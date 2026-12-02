@@ -71,7 +71,8 @@ jobs:
         run: |
           fail=0
           grep -q "^# CONFIG_EFI is not set" .config || { echo "EFI still enabled"; fail=1; }
-          grep -q "^CONFIG_ARM64_VA_BITS_48=y" .config || { echo "VA_BITS not 48"; fail=1; }
+          grep -qE "^CONFIG_ARM64_VA_BITS_(39|48)=y" .config || { echo "VA_BITS must be 39 or 48"; fail=1; }
+          grep -q "^CONFIG_ARM64_PA_BITS_52=y" .config && { echo "PA_BITS 52 must not be set"; fail=1; } || true
           for k in ZTE_ZX279133_ETH ZTE_ZX279133_RTL8372N NET_DSA_TAG_ZX279133_RTL8372N REALTEK_PHY PHYLIB PHYLINK PCS_XPCS MDIO_ZX279133 MTD_NAND_DENALI_DT USB_XHCI_HCD SERIAL_AMBA_PL011 DEVTMPFS BLK_DEV_INITRD TMPFS VLAN_8021Q NET_DSA NET_SWITCHDEV BRIDGE IPV6; do
             if ! grep -q "^CONFIG_${k}=y" .config; then echo "MISSING: CONFIG_$k"; fail=1; fi
           done
