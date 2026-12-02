@@ -2,29 +2,34 @@ name: Build HX5-9s kernel (ZX279133 + RTL8226)
 
 on:
   workflow_dispatch:
+    inputs:
+      kref:
+        description: 'Kernel commit or tag to build'
+        required: false
+        default: 'e1efdeed1398eeb9e6b950a757ae9d6f7293736d'
 
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 150
+    timeout-minutes: 180
     steps:
       - name: Checkout kernel source
         uses: actions/checkout@v4
         with:
           repository: cnjn/linux-mainline-zte-zxslc-sr1010
-          ref: e1efdeed1398eeb9e6b950a757ae9d6f7293736d
+          ref: ${{ inputs.kref }}
           fetch-depth: 1
           path: kernel
 
       - name: Install cross toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu bc flex bison libssl-dev libncurses-dev
+          sudo apt-get install -y gcc-aarch64-linux-gnu bc flex bison libssl-dev libncurses-dev python3
 
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1
         with:
-          key: hx5-kref
+          key: hx5-efioff-${{ inputs.kref }}
           max-size: 2G
 
       - name: Base config
@@ -35,6 +40,10 @@ jobs:
         working-directory: kernel
         run: |
           set -e
+          ./scripts/config --disable EFI
+          ./scripts/config --disable EFI_STUB || true
+          ./scripts/config --disable ARM64_VA_BITS_52
+          ./scripts/config --disable ARM64_PA_BITS_52
           ./scripts/config --enable IPV6
           ./scripts/config --enable BRIDGE
           ./scripts/config --disable HSR
@@ -46,6 +55,8 @@ jobs:
           done
           ./scripts/config --enable ZTE_ZX279133_ETH
           ./scripts/config --enable ZTE_ZX279133_LAN_CONDUIT
+          ./scripts/config --enable ZTE_ZX279133_RTL8372N
+          ./scripts/config --enable NET_DSA_TAG_ZX279133_RTL8372N
           ./scripts/config --enable REALTEK_PHY
           ./scripts/config --enable MTD_NAND_DENALI_DT
           ./scripts/config --enable USB_XHCI_HCD
@@ -59,10 +70,12 @@ jobs:
         working-directory: kernel
         run: |
           fail=0
-          for k in ZTE_ZX279133_ETH REALTEK_PHY PHYLIB PHYLINK COMMON_CLK_ZX279133 PHY_ZX279133_PON_SERDES PCS_XPCS MDIO_ZX279133 MTD_NAND_DENALI_DT USB_XHCI_HCD SERIAL_AMBA_PL011 DEVTMPFS BLK_DEV_INITRD TMPFS VLAN_8021Q NET_DSA NET_SWITCHDEV BRIDGE IPV6; do
+          grep -q "^# CONFIG_EFI is not set" .config || { echo "EFI still enabled"; fail=1; }
+          grep -q "^CONFIG_ARM64_VA_BITS_48=y" .config || { echo "VA_BITS not 48"; fail=1; }
+          for k in ZTE_ZX279133_ETH ZTE_ZX279133_RTL8372N NET_DSA_TAG_ZX279133_RTL8372N REALTEK_PHY PHYLIB PHYLINK PCS_XPCS MDIO_ZX279133 MTD_NAND_DENALI_DT USB_XHCI_HCD SERIAL_AMBA_PL011 DEVTMPFS BLK_DEV_INITRD TMPFS VLAN_8021Q NET_DSA NET_SWITCHDEV BRIDGE IPV6; do
             if ! grep -q "^CONFIG_${k}=y" .config; then echo "MISSING: CONFIG_$k"; fail=1; fi
           done
-          grep -E "^CONFIG_(REALTEK_PHY|ZTE_ZX279133_ETH|NET_DSA|VLAN_8021Q)=" .config
+          grep -E "^CONFIG_(REALTEK_PHY|ZTE_ZX279133_ETH|ZTE_ZX279133_RTL8372N|ARM64_VA_BITS)=" .config
           exit $fail
 
       - name: Build Image
@@ -70,6 +83,22 @@ jobs:
         run: |
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache aarch64-linux-gnu-gcc" -j$(nproc) Image
           ls -l arch/arm64/boot/Image
+
+      - name: Check Image header (plain arm64 boot Image required)
+        working-directory: kernel
+        run: |
+          python3 - <<'PY'
+          d = open('arch/arm64/boot/Image','rb').read(64)
+          code0 = int.from_bytes(d[0:4], 'little')
+          magic = d[0x38:0x3c]
+          print('code0 = 0x%08x' % code0)
+          print('magic =', magic)
+          if code0 != 0xd503201f:
+              raise SystemExit('FATAL: Image does not start with NOP (EFI/PE stub still present)')
+          if magic != b'ARM\x64':
+              raise SystemExit('FATAL: bad arm64 Image magic')
+          print('Image header OK: plain arm64 boot Image')
+          PY
 
       - name: Collect
         working-directory: kernel
