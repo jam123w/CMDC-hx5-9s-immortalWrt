@@ -2,11 +2,6 @@ name: Build HX5-9s kernel (ZX279133 + RTL8226)
 
 on:
   workflow_dispatch:
-    inputs:
-      kref:
-        description: 'Kernel commit or tag to build'
-        required: false
-        default: 'e1efdeed1398eeb9e6b950a757ae9d6f7293736d'
 
 jobs:
   build:
@@ -17,7 +12,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: cnjn/linux-mainline-zte-zxslc-sr1010
-          ref: ${{ inputs.kref }}
+          ref: e1efdeed1398eeb9e6b950a757ae9d6f7293736d
           fetch-depth: 1
           path: kernel
 
@@ -29,7 +24,7 @@ jobs:
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1
         with:
-          key: hx5-${{ inputs.kref }}
+          key: hx5-kref
           max-size: 2G
 
       - name: Base config
@@ -40,6 +35,11 @@ jobs:
         working-directory: kernel
         run: |
           set -e
+          ./scripts/config --enable IPV6
+          ./scripts/config --enable BRIDGE
+          ./scripts/config --disable HSR
+          ./scripts/config --enable NET_DSA
+          ./scripts/config --enable NET_SWITCHDEV
           ./scripts/config --enable VLAN_8021Q
           for s in ARCH_ACTIONS ARCH_AIROHA ARCH_SUNXI ARCH_ALPINE ARCH_APPLE ARCH_ARTPEC ARCH_AXIADO ARCH_BCM2835 ARCH_BCM_IPROC ARCH_BCMBCA ARCH_BRCMSTB ARCH_BERLIN ARCH_BITMAIN ARCH_BLAIZE ARCH_CIX ARCH_EXYNOS ARCH_K3 ARCH_LG1K ARCH_HISI ARCH_KEEMBAY ARCH_MEDIATEK ARCH_MESON ARCH_MICROCHIP ARCH_LAN969X ARCH_SPARX5 ARCH_MMP ARCH_MVEBU ARCH_LAYERSCAPE ARCH_MXC ARCH_S32 ARCH_MA35 ARCH_NPCM ARCH_PENSANDO ARCH_QCOM ARCH_REALTEK ARCH_RENESAS ARCH_ROCKCHIP ARCH_SEATTLE ARCH_INTEL_SOCFPGA ARCH_SOPHGO ARCH_STM32 ARCH_SYNQUACER ARCH_TEGRA ARCH_TESLA_FSD ARCH_SPRD ARCH_THUNDER ARCH_THUNDER2 ARCH_UNIPHIER ARCH_VEXPRESS ARCH_VISCONTI ARCH_XGENE ARCH_ZYNQMP; do
             ./scripts/config --disable $s || true
@@ -59,10 +59,10 @@ jobs:
         working-directory: kernel
         run: |
           fail=0
-          for k in ZTE_ZX279133_ETH REALTEK_PHY PHYLIB PHYLINK COMMON_CLK_ZX279133 PHY_ZX279133_PON_SERDES PCS_XPCS MDIO_ZX279133 MTD_NAND_DENALI_DT USB_XHCI_HCD SERIAL_AMBA_PL011 DEVTMPFS BLK_DEV_INITRD TMPFS VLAN_8021Q; do
+          for k in ZTE_ZX279133_ETH REALTEK_PHY PHYLIB PHYLINK COMMON_CLK_ZX279133 PHY_ZX279133_PON_SERDES PCS_XPCS MDIO_ZX279133 MTD_NAND_DENALI_DT USB_XHCI_HCD SERIAL_AMBA_PL011 DEVTMPFS BLK_DEV_INITRD TMPFS VLAN_8021Q NET_DSA NET_SWITCHDEV BRIDGE IPV6; do
             if ! grep -q "^CONFIG_${k}=y" .config; then echo "MISSING: CONFIG_$k"; fail=1; fi
           done
-          grep -E "^CONFIG_(REALTEK_PHY|ZTE_ZX279133_ETH|VLAN_8021Q)=" .config
+          grep -E "^CONFIG_(REALTEK_PHY|ZTE_ZX279133_ETH|NET_DSA|VLAN_8021Q)=" .config
           exit $fail
 
       - name: Build Image
