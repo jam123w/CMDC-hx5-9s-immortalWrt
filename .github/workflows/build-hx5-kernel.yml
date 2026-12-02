@@ -1,0 +1,86 @@
+name: Build HX5-9s kernel (ZX279133 + RTL8226)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kref:
+        description: 'Kernel commit or tag to build'
+        required: false
+        default: 'e1efdeed1398eeb9e6b950a757ae9d6f7293736d'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          repository: cnjn/linux-mainline-zte-zxslc-sr1010
+          ref: ${{ inputs.kref }}
+          fetch-depth: 1
+          path: kernel
+
+      - name: Install cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu bc flex bison libssl-dev libncurses-dev
+
+      - name: ccache
+        uses: hendrikmuhs/ccache-action@v1
+        with:
+          key: hx5-${{ inputs.kref }}
+          max-size: 2G
+
+      - name: Base config
+        working-directory: kernel
+        run: make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
+
+      - name: Trim to HX5-9s
+        working-directory: kernel
+        run: |
+          set -e
+          ./scripts/config --enable VLAN_8021Q
+          for s in ARCH_ACTIONS ARCH_AIROHA ARCH_SUNXI ARCH_ALPINE ARCH_APPLE ARCH_ARTPEC ARCH_AXIADO ARCH_BCM2835 ARCH_BCM_IPROC ARCH_BCMBCA ARCH_BRCMSTB ARCH_BERLIN ARCH_BITMAIN ARCH_BLAIZE ARCH_CIX ARCH_EXYNOS ARCH_K3 ARCH_LG1K ARCH_HISI ARCH_KEEMBAY ARCH_MEDIATEK ARCH_MESON ARCH_MICROCHIP ARCH_LAN969X ARCH_SPARX5 ARCH_MMP ARCH_MVEBU ARCH_LAYERSCAPE ARCH_MXC ARCH_S32 ARCH_MA35 ARCH_NPCM ARCH_PENSANDO ARCH_QCOM ARCH_REALTEK ARCH_RENESAS ARCH_ROCKCHIP ARCH_SEATTLE ARCH_INTEL_SOCFPGA ARCH_SOPHGO ARCH_STM32 ARCH_SYNQUACER ARCH_TEGRA ARCH_TESLA_FSD ARCH_SPRD ARCH_THUNDER ARCH_THUNDER2 ARCH_UNIPHIER ARCH_VEXPRESS ARCH_VISCONTI ARCH_XGENE ARCH_ZYNQMP; do
+            ./scripts/config --disable $s || true
+          done
+          ./scripts/config --enable ZTE_ZX279133_ETH
+          ./scripts/config --enable ZTE_ZX279133_LAN_CONDUIT
+          ./scripts/config --enable REALTEK_PHY
+          ./scripts/config --enable MTD_NAND_DENALI_DT
+          ./scripts/config --enable USB_XHCI_HCD
+          ./scripts/config --enable SERIAL_AMBA_PL011
+          ./scripts/config --enable DEVTMPFS
+          ./scripts/config --enable BLK_DEV_INITRD
+          ./scripts/config --enable TMPFS
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+
+      - name: Verify config
+        working-directory: kernel
+        run: |
+          fail=0
+          for k in ZTE_ZX279133_ETH REALTEK_PHY PHYLIB PHYLINK COMMON_CLK_ZX279133 PHY_ZX279133_PON_SERDES PCS_XPCS MDIO_ZX279133 MTD_NAND_DENALI_DT USB_XHCI_HCD SERIAL_AMBA_PL011 DEVTMPFS BLK_DEV_INITRD TMPFS VLAN_8021Q; do
+            if ! grep -q "^CONFIG_${k}=y" .config; then echo "MISSING: CONFIG_$k"; fail=1; fi
+          done
+          grep -E "^CONFIG_(REALTEK_PHY|ZTE_ZX279133_ETH|VLAN_8021Q)=" .config
+          exit $fail
+
+      - name: Build Image
+        working-directory: kernel
+        run: |
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache aarch64-linux-gnu-gcc" -j$(nproc) Image
+          ls -l arch/arm64/boot/Image
+
+      - name: Collect
+        working-directory: kernel
+        run: |
+          mkdir -p ../out
+          cp arch/arm64/boot/Image ../out/Image
+          cp .config ../out/config-hx5
+          cd ../out && sha256sum Image > Image.sha256 && ls -l
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hx5-kernel-image
+          path: out/
+          retention-days: 30
