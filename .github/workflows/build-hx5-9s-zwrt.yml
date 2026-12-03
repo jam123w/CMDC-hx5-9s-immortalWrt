@@ -470,29 +470,120 @@ jobs:
             exit 1
           }
 
-      # ------------------------------------------------- observability（本轮唯一改动）
-      # 只改两处内核配置，DTS / 驱动行为一律不动：
-      #   1) 关掉 CONFIG_CMDLINE_FORCE：现在它把 U-Boot 传的 bootargs 整条丢弃，
-      #      rdinit=/bin/sh、panic=30、ignore_loglevel 都传不进去。关掉后每次定位
-      #      只要串口重启（约 2 分钟），不用再烧一轮 40 分钟的构建。
-      #   2) PANIC_TIMEOUT 1 -> 30：panic 后先把栈打满串口再重启（现在 1 秒就重启，
-      #      日志经常断在半行）。
+      # ------------------------------------------ kernel config（观测 + 保命）
+      # 1) 关掉 CONFIG_CMDLINE_FORCE：它原本把 U-Boot 传的 bootargs 整条丢弃。
+      #    关掉后可传 rdinit=/bin/sh、panic=30、ignore_loglevel，定位只需要串口重启。
+      # 2) PANIC_TIMEOUT 1 -> 30：panic 后先把栈打满串口再重启。
+      # 3) WATCHDOG_NOWAYOUT=y：看门狗一旦启动不可停，shutdown 挂死也能被 60 秒硬复位。
       - name: Patch kernel config (observability)
         run: |
           set -euo pipefail
           KCFG=target/linux/zte/zx279133/config-7.3
           test -f "$KCFG" || { echo "::error::$KCFG 不存在"; exit 1; }
-          # 1) 把内置 cmdline 的强制模式换成 bootloader 模式
           sed -i 's/^CONFIG_CMDLINE_FORCE=y$/# CONFIG_CMDLINE_FORCE is not set/' "$KCFG"
           sed -i 's/^# CONFIG_CMDLINE_FROM_BOOTLOADER is not set$/CONFIG_CMDLINE_FROM_BOOTLOADER=y/' "$KCFG"
-          # 2) panic 后停 30 秒再重启
           sed -i 's/^CONFIG_PANIC_TIMEOUT=.*$/CONFIG_PANIC_TIMEOUT=30/' "$KCFG"
+          sed -i 's/^# CONFIG_WATCHDOG_NOWAYOUT is not set$/CONFIG_WATCHDOG_NOWAYOUT=y/' "$KCFG"
           echo "--- 改后 ---"
-          grep -n 'CONFIG_CMDLINE\|CONFIG_PANIC_TIMEOUT' "$KCFG" || true
+          grep -n '^CONFIG_CMDLINE\|^# CONFIG_CMDLINE\|^CONFIG_PANIC_TIMEOUT\|^CONFIG_WATCHDOG_NOWAYOUT' "$KCFG" || true
           grep -q '^CONFIG_CMDLINE_FROM_BOOTLOADER=y$' "$KCFG" || { echo "::error::CMDLINE_FROM_BOOTLOADER 没设成 y"; exit 1; }
           grep -q '^# CONFIG_CMDLINE_FORCE is not set$' "$KCFG" || { echo "::error::CMDLINE_FORCE 没关掉"; exit 1; }
           grep -q '^CONFIG_PANIC_TIMEOUT=30$' "$KCFG" || { echo "::error::PANIC_TIMEOUT 没改成 30"; exit 1; }
+          grep -q '^CONFIG_WATCHDOG_NOWAYOUT=y$' "$KCFG" || { echo "::error::WATCHDOG_NOWAYOUT 没打开"; exit 1; }
           echo "KCFG_GATE: PASS"
+
+      # ------------------------------------------------ debug breadcrumbs
+      # 目的：把 npu-pon bring-up 的崩溃点收窄到某一行以内。
+      # 全部是 pr_err，不动控制流；锚点断言唯一命中，对不上 1 分钟内就失败。
+      # 新建文件 hunk 头的 +1,N 会同步重算，避免 patch 判 corrupt。
+      - name: Instrument GE bring-up (debug prints)
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          p = "target/linux/zte/patches-7.3/330-net-zx279133-npu-datapath.patch"
+          s = open(p, encoding="utf-8", errors="surrogateescape").read()
+          orig_len = len(s)
+
+          def sub(old, new, tag):
+              global s
+              n = s.count(old)
+              if n != 1:
+                  print("::error::anchor %s count=%d" % (tag, n))
+                  sys.exit(1)
+              s = s.replace(old, new, 1)
+
+          sub("+\teth->hardware_prepared = true;\n+\tif (eth->multi_port_mode) {\n",
+              "+\teth->hardware_prepared = true;\n"
+              "+\tpr_err(\"DBGHP multi=%d host_if=%d pw=%d\\n\", eth->multi_port_mode,\n"
+              "+\t       eth->host_interface, (int)eth->serdes_powered);\n"
+              "+\tif (eth->multi_port_mode) {\n", "hp_multi")
+
+          sub("+\t\t\tu8 mac_idx = eth->phys_ports[p].mac_index;\n",
+              "+\t\t\tu8 mac_idx = eth->phys_ports[p].mac_index;\n"
+              "+\t\t\tpr_err(\"DBGPORT p=%d mac=%u ndev=%d link=%d\\n\", p, mac_idx,\n"
+              "+\t\t\t       !!READ_ONCE(eth->phys_ports[p].ndev),\n"
+              "+\t\t\t       !!eth->phys_ports[p].link_up);\n", "port_state")
+
+          sub("+\t\t}\n+\t}\n+\tzx279133_xmac_stats_start(eth);\n",
+              "+\t\t}\n+\t}\n"
+              "+\tpr_err(\"DBGHP loop done, stats+ptp next\\n\");\n"
+              "+\tzx279133_xmac_stats_start(eth);\n", "hp_loop_end")
+
+          sub("+\tvoid __iomem *runt_reg = eth->base + 0x0034 + 4 * smac_idx;\n+\tu32 val;\n",
+              "+\tvoid __iomem *runt_reg = eth->base + 0x0034 + 4 * smac_idx;\n+\tu32 val;\n"
+              "+\tpr_err(\"DBGSMAC enter idx=%u\\n\", smac_idx);\n", "smac_enter")
+
+          sub("+\twritel(val & ~ZX279133_SMAC_RESET_BIT(smac_idx), reset);\n+\tusleep_range(1718, 1818);\n",
+              "+\twritel(val & ~ZX279133_SMAC_RESET_BIT(smac_idx), reset);\n"
+              "+\tpr_err(\"DBGSMAC reset-assert idx=%u\\n\", smac_idx);\n"
+              "+\tusleep_range(1718, 1818);\n", "smac_assert")
+
+          sub("+\twritel(val | ZX279133_SMAC_RESET_BIT(smac_idx), reset);\n",
+              "+\twritel(val | ZX279133_SMAC_RESET_BIT(smac_idx), reset);\n"
+              "+\tpr_err(\"DBGSMAC reset-release idx=%u\\n\", smac_idx);\n", "smac_release")
+
+          sub("+\twritel(readl(smac + 0x0d30) | BIT(5), smac + 0x0d30);\n",
+              "+\twritel(readl(smac + 0x0d30) | BIT(5), smac + 0x0d30);\n"
+              "+\tpr_err(\"DBGSMAC done idx=%u\\n\", smac_idx);\n", "smac_done")
+
+          sub("+\tu32 conf = 0x00fa2203; /* Includes RX_EN (BIT 0) | TX_EN (BIT 1) */\n+\tu32 val;\n",
+              "+\tu32 conf = 0x00fa2203; /* Includes RX_EN (BIT 0) | TX_EN (BIT 1) */\n+\tu32 val;\n"
+              "+\tpr_err(\"DBGLINK enter idx=%u speed=%d dup=%d\\n\", smac_idx, speed, duplex);\n", "link_enter")
+
+          sub("+\treadl_poll_timeout(eth->base + ZX279133_SMAC_SOPC_READY(smac_idx),\n",
+              "+\tpr_err(\"DBGLINK poll idx=%u\\n\", smac_idx);\n"
+              "+\treadl_poll_timeout(eth->base + ZX279133_SMAC_SOPC_READY(smac_idx),\n", "link_poll")
+
+          # 新建文件的 hunk 头 +1,N 必须同步重算，否则 patch 判 corrupt
+          lines = s.split("\n")
+          out = []
+          fixed = 0
+          i = 0
+          while i < len(lines):
+              ln = lines[i]
+              m = re.match(r"(@@ -0,0 \+1,)(\d+)( @@)", ln)
+              if not m:
+                  out.append(ln)
+                  i += 1
+                  continue
+              j = i + 1
+              cnt = 0
+              while j < len(lines):
+                  nxt = lines[j]
+                  if nxt.startswith("@@") or nxt.startswith("diff --git") or nxt.startswith("--- ") or nxt.startswith("+++ "):
+                      break
+                  if nxt.startswith("+"):
+                      cnt += 1
+                  j += 1
+              out.append(m.group(1) + str(cnt) + m.group(3))
+              if cnt != int(m.group(2)):
+                  fixed += 1
+              i += 1
+          s = "\n".join(out)
+          open(p, "w", encoding="utf-8", errors="surrogateescape").write(s)
+          print("DBG_INJECT: OK %d -> %d bytes, hunk counts fixed = %d" % (orig_len, len(s), fixed))
+          print("DBG_MARKERS:", s.count("DBGHP") + s.count("DBGPORT") + s.count("DBGSMAC") + s.count("DBGLINK"))
+          PY
 
       - name: Install feeds
         run: |
@@ -698,23 +789,37 @@ jobs:
           done
           echo
           echo
-          echo "=== 内核 config 自检（本轮关键：cmdline 控制权 / panic 延时）==="
-          KC=$(ls -d build_dir/target-aarch64_*/linux-zte_zx279133/.config 2>/dev/null | head -1 || true)
+          echo "=== 内核树实际位置 ==="
+          ls -d build_dir/*/linux-*/ 2>/dev/null | head -5 || true
+          ls -d build_dir/*/linux-*/*/ 2>/dev/null | head -5 || true
+          echo "=== 内核 config 自检（cmdline 控制权 / panic 延时 / 看门狗）==="
+          KC=$(find build_dir -maxdepth 5 -path '*linux-zte_zx279133*' -name '.config' 2>/dev/null | head -1 || true)
           if [ -n "${KC:-}" ] && [ -f "$KC" ]; then
-            grep -E '^CONFIG_CMDLINE|^# CONFIG_CMDLINE|^CONFIG_PANIC_TIMEOUT' "$KC" || true
+            grep -E '^CONFIG_CMDLINE|^# CONFIG_CMDLINE|^CONFIG_PANIC_TIMEOUT|^CONFIG_WATCHDOG_NOWAYOUT' "$KC" || true
             if grep -q '^CONFIG_CMDLINE_FORCE=y$' "$KC"; then
-              echo "::error::编出来的内核仍然是 CMDLINE_FORCE=y，bootargs 依旧无效，本轮观测目的落空"
+              echo "::error::编出来的内核仍是 CMDLINE_FORCE=y，bootargs 依旧无效"
             elif grep -q '^CONFIG_PANIC_TIMEOUT=30$' "$KC"; then
-              echo "KCONFIG_GATE: PASS（bootargs 生效 + panic 停留 30s）"
+              if grep -q '^CONFIG_WATCHDOG_NOWAYOUT=y$' "$KC"; then
+                echo "KCONFIG_GATE: PASS（bootargs 生效 + panic 30s + 看门狗不可停）"
+              else
+                echo "::warning::WATCHDOG_NOWAYOUT 在内核里没生效"
+              fi
             else
               echo "::error::PANIC_TIMEOUT 没到 30，panic 日志还会被截断"
             fi
           else
             echo "::warning::找不到内核 .config，跳过 KCONFIG_GATE"
           fi
+          echo "=== 调试打点是否真的进了模块 ==="
+          DBG_HIT=$(grep -a -l "DBGHP" -r build_dir --include='*.ko' 2>/dev/null | head -3)
+          if [ -n "$DBG_HIT" ]; then
+            echo "DBG_GATE: PASS"
+            echo "$DBG_HIT"
+          else
+            echo "::error::构建产物里找不到 DBGHP 打点，这版等于白编"
+          fi
           echo "=== arm64 Image / dtb 尺寸 ==="
-          ls -l build_dir/target-aarch64_*/linux-zte_zx279133/arch/arm64/boot/Image 2>/dev/null || true
-          ls -l build_dir/target-aarch64_*/linux-zte_zx279133/arch/arm64/boot/dts/zte/*hx5* 2>/dev/null || true
+          find build_dir -maxdepth 6 -path '*linux-zte_zx279133*' \( -name Image -o -name 'zx279133-cmdc-hx5-9s.dtb' \) -printf '%s %p\n' 2>/dev/null | head -5 || true
           echo
           echo "=== 缓存目录体积（决定下一轮能不能存下）==="
           du -sh dl staging_dir build_dir 2>/dev/null || true
