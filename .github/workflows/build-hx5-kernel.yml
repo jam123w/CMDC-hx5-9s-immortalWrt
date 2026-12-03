@@ -1,4 +1,4 @@
-name: Build HX5-9s kernel v23 (defconfig + BRIDGE/NET_DSA =y, EFI off) x2 variants
+name: Build HX5-9s kernel v25 (builtin DSA + slim config to fit U-Boot 32MB bootm limit)
 
 on:
   workflow_dispatch:
@@ -12,13 +12,10 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [builtin, modules]
     env:
       APT_OPTS: "-o Acquire::Retries=5 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15"
-      VARIANT: ${{ matrix.variant }}
+      # U-Boot 的 bootm 解压上限约 32MB（v24 实测：49MB 内核报 inflate -5 / Image too large）
+      MAX_IMAGE_BYTES: "31457280"
     steps:
       - name: Checkout kernel source
         uses: actions/checkout@v4
@@ -28,7 +25,6 @@ jobs:
           fetch-depth: 1
           path: kernel
 
-      # apt 源偶发抽到极慢节点（实测 83 kB/s）。先测速选镜像，改坏自动回滚。
       - name: Install cross toolchain
         run: |
           set -euo pipefail
@@ -64,25 +60,29 @@ jobs:
         uses: hendrikmuhs/ccache-action@v1
         continue-on-error: true
         with:
-          key: hx5-v23-${{ matrix.variant }}
+          key: hx5-v25-builtin
           max-size: 2G
 
-      # 基准 = 仓库 pristine defconfig，只做下面几件已被实证过的事：
+      # 基准 = 仓库 pristine defconfig。
+      # A 组：让 DSA 链路真的能编译成 y（已在本地用同版本源码逐项验证）
       #   EFI off      : 否则 Image 带 PE 头，bootm 跳 DOS stub 静默死（v16/v18 实证）
       #   IPV6=y       : BRIDGE 依赖 "IPV6 || IPV6=n"，defconfig 是 IPV6=m -> BRIDGE 封顶 m
       #   BRIDGE=y     : NET_DSA 依赖 "BRIDGE || BRIDGE=n"，BRIDGE=m 时 NET_DSA 封顶 m
-      #   HSR 关掉     : NET_DSA 依赖 "HSR || HSR=n"，defconfig 是 HSR=m -> NET_DSA 又封顶 m
-      #   NET_DSA=y    : zx279133-idm.o 是内置的，引用 dsa_core 的 vid_is_dsa_8021q，
-      #                  内置代码不能引用模块符号，NET_DSA=m 时 vmlinux 链接必断（v20 实证）
-      # 这一整条链已在本地用同版本源码逐项验证过，olddefconfig 后能稳定落在 y。
-      # 变体差异只在于 switch/tag 是内置还是模块：
-      #   builtin : ZTE_ZX279133_RTL8372N=y + tag=y，无需 insmod
-      #   modules : 保持 =m，随 artifact 交付 .ko，initramfs 里 insmod
+      #   HSR off      : NET_DSA 依赖 "HSR || HSR=n"，defconfig 是 HSR=m -> NET_DSA 又封顶 m
+      #   NET_DSA=y    : zx279133-idm.o 内置且引用 dsa_core 的 vid_is_dsa_8021q，
+      #                  NET_DSA=m 时 vmlinux 链接必断（v20 实证）
+      # B 组：把 Image 从 49MB 压到 32MB 以内（U-Boot bootm 解压上限，v24 实证）
+      #   KALLSYMS_ALL off : v23 的 System.map 有 195687 个符号，全符号名进 .rodata，约 7MB
+      #   DRM off          : 光猫无显示无 GPU，arm64 defconfig 的 DRM 全家桶是最大头
+      #   SOUND/MEDIA off  : 无音频、无摄像头
+      #   HID/BT/WLAN off  : 无 WiFi（铭牌确认不带 WiFi）、无蓝牙、无键鼠
+      #   这些全是「本板不可能用到」的顶层子系统，不碰 ZTE/NPPT/DSA/PHY 任何一项
       - name: Config
         working-directory: kernel
         run: |
           set -e
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
+          # --- A: DSA 生效 ---
           ./scripts/config --disable EFI
           ./scripts/config --disable EFI_STUB || true
           ./scripts/config --enable IPV6
@@ -90,44 +90,84 @@ jobs:
           ./scripts/config --disable HSR
           ./scripts/config --enable VLAN_8021Q
           ./scripts/config --enable NET_DSA
-          if [ "$VARIANT" = "builtin" ]; then
-            ./scripts/config --enable ZTE_ZX279133_RTL8372N
-            ./scripts/config --enable NET_DSA_TAG_ZX279133_RTL8372N
-          fi
+          ./scripts/config --enable ZTE_ZX279133_RTL8372N
+          ./scripts/config --enable NET_DSA_TAG_ZX279133_RTL8372N
+          # --- B: 瘦身到放得进 U-Boot ---
+          ./scripts/config --disable DEBUG_INFO
+          ./scripts/config --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT
+          ./scripts/config --disable DEBUG_INFO_REDUCED
+          ./scripts/config --disable KALLSYMS_ALL
+          ./scripts/config --disable DRM
+          ./scripts/config --disable FB
+          ./scripts/config --disable SOUND
+          ./scripts/config --disable MEDIA_SUPPORT
+          ./scripts/config --disable HID
+          ./scripts/config --disable BT
+          ./scripts/config --disable CFG80211
+          ./scripts/config --disable MAC80211
+          ./scripts/config --disable WLAN
+          ./scripts/config --disable INPUT_MOUSE
+          ./scripts/config --disable INPUT_JOYSTICK
+          ./scripts/config --disable INPUT_TABLET
+          ./scripts/config --disable INPUT_TOUCHSCREEN
+          ./scripts/config --disable SCSI
+          ./scripts/config --disable ATA
+          ./scripts/config --disable USB_STORAGE
+          ./scripts/config --disable IIO
+          ./scripts/config --disable PWM
+          ./scripts/config --disable HW_RANDOM
+          ./scripts/config --disable NFS_FS
+          ./scripts/config --disable CIFS
+          ./scripts/config --disable CEPH_FS
+          ./scripts/config --disable FUSE_FS
+          ./scripts/config --disable 9P_FS
+          ./scripts/config --disable CAN
+          ./scripts/config --disable NFC
+          ./scripts/config --disable HAMRADIO
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
-          echo "=== effective options (variant=$VARIANT) ==="
-          grep -E "^CONFIG_(IPV6|REALTEK_PHY|ZTE_ZX279133_ETH|ZTE_ZX279133_LAN_CONDUIT|ZTE_ZX279133_RTL8372N|NET_DSA|NET_DSA_TAG_ZX279133_RTL8372N|NET_SWITCHDEV|BRIDGE|VLAN_8021Q|MDIO_ZX279133|PCS_XPCS|PHY_ZX279133_PON_SERDES|PHY_ZX279133_UNI_SERDES|COMMON_CLK_ZX279133|SERIAL_AMBA_PL011|SERIAL_AMBA_PL011_CONSOLE|ARM_AMBA|ARM64_VA_BITS)=" .config || true
-          grep -E "^# CONFIG_(EFI|HSR) is not set" .config || true
+          echo "=== effective options ==="
+          grep -E "^CONFIG_(IPV6|REALTEK_PHY|ZTE_ZX279133_ETH|ZTE_ZX279133_LAN_CONDUIT|ZTE_ZX279133_RTL8372N|NET_DSA|NET_DSA_TAG_ZX279133_RTL8372N|NET_SWITCHDEV|BRIDGE|VLAN_8021Q|MDIO_ZX279133|PCS_XPCS|PHY_ZX279133_PON_SERDES|PHY_ZX279133_UNI_SERDES|COMMON_CLK_ZX279133|SERIAL_AMBA_PL011|SERIAL_AMBA_PL011_CONSOLE|KALLSYMS|ARM64_VA_BITS)=" .config || true
+          grep -E "^# CONFIG_(EFI|HSR|DRM|FB|SOUND|MEDIA_SUPPORT|HID|BT|CFG80211|MAC80211|WLAN|KALLSYMS_ALL|SCSI|IIO|PWM|NFS_FS|CAN) is not set" .config || true
 
-      - name: Preflight (fail fast, before the 10 min build)
+      - name: Preflight (fail fast, before the long build)
         working-directory: kernel
         run: |
           fail=0
           chk_y(){ grep -q "^CONFIG_$1=y" .config || { echo "FATAL: CONFIG_$1 must be =y"; fail=1; }; }
-          chk_val(){ grep -q "^CONFIG_$1=$2" .config || { echo "FATAL: CONFIG_$1 must be $2 (got: $(grep -E "^CONFIG_$1=" .config || echo 'absent'))"; fail=1; }; }
           chk_unset(){ grep -q "^# CONFIG_$1 is not set" .config || { echo "FATAL: CONFIG_$1 must be unset"; fail=1; }; }
+          # A 组：一个都不能少，少一个 4 口就不通
           chk_unset EFI
           chk_unset HSR
           chk_y IPV6
           chk_y BRIDGE
           chk_y NET_DSA
-          chk_y SERIAL_AMBA_PL011_CONSOLE
-          chk_y REALTEK_PHY
           chk_y ZTE_ZX279133_ETH
           chk_y ZTE_ZX279133_LAN_CONDUIT
-          chk_y PHY_ZX279133_UNI_SERDES
+          chk_y ZTE_ZX279133_RTL8372N
+          chk_y NET_DSA_TAG_ZX279133_RTL8372N
+          chk_y REALTEK_PHY
+          chk_y MDIO_ZX279133
           chk_y PCS_XPCS
-          # 函数实际住在 net/dsa/tag_8021q.c（GPL 导出），确认这坑不会换个地方再犯
+          chk_y PHY_ZX279133_PON_SERDES
+          chk_y PHY_ZX279133_UNI_SERDES
+          chk_y SERIAL_AMBA_PL011_CONSOLE
+          chk_y KALLSYMS
           grep -q "vid_is_dsa_8021q" net/dsa/tag_8021q.c || { echo "FATAL: vid_is_dsa_8021q moved out of net/dsa/tag_8021q.c"; fail=1; }
-          if [ "$VARIANT" = "builtin" ]; then
-            chk_y ZTE_ZX279133_RTL8372N
-            chk_y NET_DSA_TAG_ZX279133_RTL8372N
-          else
-            chk_val ZTE_ZX279133_RTL8372N m
-            chk_val NET_DSA_TAG_ZX279133_RTL8372N m
-          fi
+          # B 组：确认瘦身项真的关掉了，否则 Image 会撑爆 bootm
+          chk_unset KALLSYMS_ALL
+          chk_unset DRM
+          chk_unset SOUND
+          chk_unset MEDIA_SUPPORT
+          chk_unset SCSI
+          chk_unset IIO
+          chk_unset NFS_FS
+          # 平台/存储/看门狗/串口这些必需项不能被瘦身连带关掉
+          chk_y BLOCK
+          chk_y MTD
+          chk_y MTD_NAND_DENALI
+          chk_y ZX279133_WATCHDOG
           if [ "$fail" -ne 0 ]; then echo "PREFLIGHT FAILED"; exit 1; fi
-          echo "PREFLIGHT OK (variant=$VARIANT)"
+          echo "PREFLIGHT OK"
 
       - name: Build Image
         working-directory: kernel
@@ -136,28 +176,26 @@ jobs:
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache aarch64-linux-gnu-gcc" -j$(nproc) Image
           ls -l arch/arm64/boot/Image
 
-      - name: Build modules (modules variant only)
-        if: matrix.variant == 'modules'
-        working-directory: kernel
-        run: |
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache aarch64-linux-gnu-gcc" -k -j$(nproc) modules || true
-          echo "=== needed modules found ==="
-          for n in tag_zx279133_rtl8372n.ko zx279133_rtl8372n.ko; do find . -name "$n" -print || true; done
-
-      - name: Check Image header (must be plain arm64 boot Image)
+      - name: Check Image header and size (must fit U-Boot bootm)
         working-directory: kernel
         run: |
           python3 - <<'PY'
-          d = open('arch/arm64/boot/Image','rb').read(64)
+          import os, sys
+          p = 'arch/arm64/boot/Image'
+          size = os.path.getsize(p)
+          d = open(p,'rb').read(64)
           code0 = int.from_bytes(d[0:4], 'little')
           magic = d[0x38:0x3c]
-          print('code0 = 0x%08x' % code0)
-          print('magic =', magic)
+          print('Image size = %d bytes (%.1f MB)' % (size, size/1048576.0))
+          print('code0 = 0x%08x   magic = %r' % (code0, magic))
           if code0 != 0xd503201f:
-              raise SystemExit('FATAL: Image starts with PE/EFI stub, not bootable by bootm')
+              sys.exit('FATAL: Image starts with PE/EFI stub, not bootable by bootm')
           if magic != b'ARM\x64':
-              raise SystemExit('FATAL: bad arm64 Image magic')
-          print('Image header OK')
+              sys.exit('FATAL: bad arm64 Image magic')
+          limit = int(os.environ.get('MAX_IMAGE_BYTES', '31457280'))
+          if size > limit:
+              sys.exit('FATAL: Image %.1f MB exceeds U-Boot bootm limit %.1f MB - slim the config further' % (size/1048576.0, limit/1048576.0))
+          print('Image header/size OK')
           PY
 
       - name: Collect
@@ -165,26 +203,19 @@ jobs:
         run: |
           set -e
           rm -rf ../out
-          mkdir -p ../out/koa
+          mkdir -p ../out
           cp arch/arm64/boot/Image ../out/Image
           cp .config ../out/config-hx5
           cp System.map ../out/System.map 2>/dev/null || true
           cp modules.builtin ../out/modules.builtin.txt 2>/dev/null || true
-          find . -name '*.ko' -print0 | xargs -0 -r -I{} cp {} ../out/koa/ || true
-          echo "=== .ko in bundle ($(ls ../out/koa | wc -l)) ==="
-          ls -l ../out/koa | head -40
-          if [ "$VARIANT" = "modules" ]; then
-            for f in tag_zx279133_rtl8372n.ko zx279133_rtl8372n.ko; do
-              [ -f "../out/koa/$f" ] || { echo "FATAL: missing module $f"; exit 1; }
-            done
-          fi
           echo "=== kernel version string ==="
           strings arch/arm64/boot/Image | grep -m1 -E "^Linux version" || true
-          tar -czf ../out/modules.tar.gz -C ../out koa
+          echo "=== key symbols ==="
+          grep -E " (T|t) (vid_is_dsa_8021q|dsa_register_switch|rtl8372n_phy_probe)$" ../out/System.map || true
           cd ../out && sha256sum Image config-hx5 > SHA256SUMS && cat SHA256SUMS && ls -l
 
       - uses: actions/upload-artifact@v4
         with:
-          name: hx5-kernel-v23-${{ matrix.variant }}
+          name: hx5-kernel-v25-builtin
           path: out/
           retention-days: 30
