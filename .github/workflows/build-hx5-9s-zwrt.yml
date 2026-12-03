@@ -498,7 +498,24 @@ jobs:
       - name: Build
         run: |
           set -o pipefail
-          make -j"$(nproc)" 2>&1 | tee build.log
+          if make -j"$(nproc)" 2>&1 | tee build.log; then
+            echo "BUILD OK"
+            exit 0
+          fi
+
+          echo "::error::构建失败，开始定位"
+          echo "=== 磁盘 ==="
+          df -h . || true
+          echo "=== 内存 ==="
+          free -m || true
+          echo "=== 内核日志（OOM 证据）==="
+          sudo dmesg 2>/dev/null | tail -n 20 || true
+          echo "=== 增量重跑失败点，V=s 打印完整命令行 ==="
+          # make 是增量的：上面编过的都在，这里只重做失败那一步，
+          # 几十秒就能把真正的报错打印到日志末尾。
+          make V=s 2>&1 | tee -a build.log | tail -n 150
+          echo "::error::上面 tail 出来的就是真正的失败原因"
+          exit 1
 
       - name: Report
         if: always()
