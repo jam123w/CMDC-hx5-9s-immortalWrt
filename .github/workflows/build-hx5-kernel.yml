@@ -1,4 +1,4 @@
-name: Build HX5-9s kernel (defconfig + EFI off) v19
+name: Build HX5-9s kernel v20 (defconfig, EFI off, +modules)
 
 on:
   workflow_dispatch:
@@ -24,16 +24,16 @@ jobs:
       - name: Install cross toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu bc flex bison libssl-dev libncurses-dev python3
+          sudo apt-get install -y gcc-aarch64-linux-gnu bc flex bison libssl-dev libncurses-dev python3 ccache
 
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1
         with:
-          key: hx5-v19-${{ inputs.kref }}
+          key: hx5-v20
           max-size: 2G
 
-      # 只做一件事：把 EFI 关掉，产出能被 U-Boot bootm 直接引导的裸 arm64 Image。
-      # 其余全部沿用仓库自带 defconfig（REALTEK_PHY / ZTE_ZX279133_* / PL011 / NAND 等本来就在里面）。
+      # 内核配置与 cnjn 基线完全一致，只关 EFI（否则 Image 带 PE 头，bootm 跳进 DOS stub 静默死）。
+      # 其余一律不碰：REALTEK_PHY / ZX279133_ETH / PL011 本来就是 =y，DSA 与 switch 是 =m。
       - name: Config (defconfig, EFI off only)
         working-directory: kernel
         run: |
@@ -42,26 +42,48 @@ jobs:
           ./scripts/config --disable EFI
           ./scripts/config --disable EFI_STUB || true
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
-          echo "--- key options ---"
-          grep -E "^CONFIG_(REALTEK_PHY|ZTE_ZX279133_|NET_DSA=|NET_DSA_TAG_ZX279133|ARM64_VA_BITS|SERIAL_AMBA_PL011|MTD_NAND_DENALI_DT|COMMON_CLK_ZX279133|PINCTRL_ZX279133)" .config
-          grep -E "^# CONFIG_EFI is not set" .config
+          echo "=== port-related options (recorded, not forced) ==="
+          grep -E "^CONFIG_(REALTEK_PHY|ZTE_ZX279133_ETH|ZTE_ZX279133_RTL8372N|NET_DSA|NET_DSA_TAG_ZX279133_RTL8372N|MDIO_ZX279133|PCS_XPCS|PHY_ZX279133_PON_SERDES|PHY_ZX279133_UNI_SERDES|COMMON_CLK_ZX279133)=" .config || true
+          echo "=== disabled entries ==="
+          for s in EFI EFI_STUB ZTE_ZX279133_RTL8372N NET_DSA_TAG_ZX279133_RTL8372N NET_DSA; do
+            grep -E "^# CONFIG_${s} is not set" .config || true
+          done
 
-      - name: Verify config
+      # 秒级失败：配置不合预期就别浪费后面十分钟。
+      - name: Preflight (fail fast)
         working-directory: kernel
         run: |
           fail=0
-          grep -q "^# CONFIG_EFI is not set" .config || { echo "EFI still enabled"; fail=1; }
-          grep -q "^CONFIG_REALTEK_PHY=y" .config || { echo "MISSING REALTEK_PHY"; fail=1; }
-          grep -q "^CONFIG_ZTE_ZX279133_ETH=y" .config || { echo "MISSING ZX279133_ETH"; fail=1; }
-          grep -q "^CONFIG_SERIAL_AMBA_PL011_CONSOLE=y" .config || { echo "MISSING PL011_CONSOLE"; fail=1; }
-          grep -E "^CONFIG_ARM64_VA_BITS" .config
-          exit $fail
+          chk_y(){ grep -q "^CONFIG_$1=y" .config || { echo "FATAL: CONFIG_$1 is not =y"; fail=1; }; }
+          chk_ym(){ grep -qE "^CONFIG_$1=(y|m)" .config || { echo "FATAL: CONFIG_$1 missing"; fail=1; }; }
+          grep -q "^# CONFIG_EFI is not set" .config || { echo "FATAL: EFI still on -> PE stub -> bootm dies"; fail=1; }
+          chk_y SERIAL_AMBA_PL011_CONSOLE
+          chk_y REALTEK_PHY
+          chk_y ZTE_ZX279133_ETH
+          chk_y PHY_ZX279133_UNI_SERDES
+          chk_y PCS_XPCS
+          chk_ym ZTE_ZX279133_RTL8372N
+          chk_ym NET_DSA
+          chk_ym NET_DSA_TAG_ZX279133_RTL8372N
+          if [ "$fail" -ne 0 ]; then echo "PREFLIGHT FAILED"; exit 1; fi
+          echo "PREFLIGHT OK"
 
       - name: Build Image
         working-directory: kernel
         run: |
+          set -e
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache aarch64-linux-gnu-gcc" -j$(nproc) Image
           ls -l arch/arm64/boot/Image
+
+      # -k：无关模块编不过不影响主线；最后只硬性检查我们真正需要的三个。
+      - name: Build modules (keep going)
+        working-directory: kernel
+        run: |
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache aarch64-linux-gnu-gcc" -k -j$(nproc) modules || true
+          echo "=== needed modules found ==="
+          for n in dsa_core.ko tag_zx279133_rtl8372n.ko zx279133_rtl8372n.ko; do
+            find . -name "$n" -print || true
+          done
 
       - name: Check Image header (must be plain arm64 boot Image)
         working-directory: kernel
@@ -82,13 +104,29 @@ jobs:
       - name: Collect
         working-directory: kernel
         run: |
-          mkdir -p ../out
+          set -e
+          rm -rf ../out
+          mkdir -p ../out/koa
           cp arch/arm64/boot/Image ../out/Image
           cp .config ../out/config-hx5
-          cd ../out && sha256sum Image > Image.sha256 && ls -l
+          cp System.map ../out/System.map 2>/dev/null || true
+          cp modules.builtin ../out/modules.builtin.txt 2>/dev/null || true
+          cp modules.order ../out/modules.order.txt 2>/dev/null || true
+          find . -name '*.ko' -print0 | xargs -0 -r -I{} cp {} ../out/koa/ || true
+          echo "=== .ko in bundle ($(ls ../out/koa | wc -l)) ==="
+          ls -l ../out/koa | head -60
+          for f in dsa_core.ko tag_zx279133_rtl8372n.ko zx279133_rtl8372n.ko; do
+            if [ ! -f "../out/koa/$f" ]; then echo "FATAL: missing module $f"; exit 1; fi
+          done
+          echo "=== kernel version string ==="
+          strings arch/arm64/boot/Image | grep -m1 -E "^Linux version" || true
+          echo "=== vermagic of the switch module ==="
+          strings ../out/koa/zx279133_rtl8372n.ko | grep -m1 -E "^6\.[0-9]+\.[0-9]+" || true
+          tar -czf ../out/modules.tar.gz -C ../out koa
+          cd ../out && sha256sum Image modules.tar.gz config-hx5 > SHA256SUMS && cat SHA256SUMS && ls -l
 
       - uses: actions/upload-artifact@v4
         with:
-          name: hx5-kernel-image-v19
+          name: hx5-kernel-v20
           path: out/
           retention-days: 30
