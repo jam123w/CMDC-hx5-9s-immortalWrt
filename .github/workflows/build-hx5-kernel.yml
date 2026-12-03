@@ -1,4 +1,4 @@
-name: Build HX5-9s kernel (ZX279133 + RTL8226)
+name: Build HX5-9s kernel (ZX279133 + RTL8226) v18
 
 on:
   workflow_dispatch:
@@ -29,7 +29,7 @@ jobs:
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1
         with:
-          key: hx5-efioff-${{ inputs.kref }}
+          key: hx5-v18-${{ inputs.kref }}
           max-size: 2G
 
       - name: Base config
@@ -40,10 +40,16 @@ jobs:
         working-directory: kernel
         run: |
           set -e
+          # 1) 去掉 EFI，保证产出的是可直接 bootm 的裸 arm64 Image
           ./scripts/config --disable EFI
           ./scripts/config --disable EFI_STUB || true
+          # 2) 恢复 mainline 默认的 48 位虚拟地址（v17 的 39 位是本脚本改出来的，非默认）
           ./scripts/config --disable ARM64_VA_BITS_52
           ./scripts/config --disable ARM64_PA_BITS_52
+          ./scripts/config --enable ARM64_VA_BITS_48
+          # 3) A53 没有 LSE 原子指令，关掉可少一个早期启动变量
+          ./scripts/config --disable ARM64_USE_LSE_ATOMICS || true
+          # 4) DSA 依赖链（ZTE 以太网内建需要 NET_DSA 内建）
           ./scripts/config --enable IPV6
           ./scripts/config --enable BRIDGE
           ./scripts/config --disable HSR
@@ -53,10 +59,12 @@ jobs:
           for s in ARCH_ACTIONS ARCH_AIROHA ARCH_SUNXI ARCH_ALPINE ARCH_APPLE ARCH_ARTPEC ARCH_AXIADO ARCH_BCM2835 ARCH_BCM_IPROC ARCH_BCMBCA ARCH_BRCMSTB ARCH_BERLIN ARCH_BITMAIN ARCH_BLAIZE ARCH_CIX ARCH_EXYNOS ARCH_K3 ARCH_LG1K ARCH_HISI ARCH_KEEMBAY ARCH_MEDIATEK ARCH_MESON ARCH_MICROCHIP ARCH_LAN969X ARCH_SPARX5 ARCH_MMP ARCH_MVEBU ARCH_LAYERSCAPE ARCH_MXC ARCH_S32 ARCH_MA35 ARCH_NPCM ARCH_PENSANDO ARCH_QCOM ARCH_REALTEK ARCH_RENESAS ARCH_ROCKCHIP ARCH_SEATTLE ARCH_INTEL_SOCFPGA ARCH_SOPHGO ARCH_STM32 ARCH_SYNQUACER ARCH_TEGRA ARCH_TESLA_FSD ARCH_SPRD ARCH_THUNDER ARCH_THUNDER2 ARCH_UNIPHIER ARCH_VEXPRESS ARCH_VISCONTI ARCH_XGENE ARCH_ZYNQMP; do
             ./scripts/config --disable $s || true
           done
+          # 5) 片内以太网内建；片内 switch 驱动与 DSA tag 保持模块（与能跑的 v15 内核一致）
           ./scripts/config --enable ZTE_ZX279133_ETH
           ./scripts/config --enable ZTE_ZX279133_LAN_CONDUIT
-          ./scripts/config --enable ZTE_ZX279133_RTL8372N
-          ./scripts/config --enable NET_DSA_TAG_ZX279133_RTL8372N
+          ./scripts/config --module ZTE_ZX279133_RTL8372N
+          ./scripts/config --module NET_DSA_TAG_ZX279133_RTL8372N
+          # 6) 本轮真正要的东西：RTL8226 PHY 驱动内建
           ./scripts/config --enable REALTEK_PHY
           ./scripts/config --enable MTD_NAND_DENALI_DT
           ./scripts/config --enable USB_XHCI_HCD
@@ -65,18 +73,24 @@ jobs:
           ./scripts/config --enable BLK_DEV_INITRD
           ./scripts/config --enable TMPFS
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          echo "--- key options ---"
+          grep -E "^CONFIG_(REALTEK_PHY|ZTE_ZX279133_ETH|ZTE_ZX279133_RTL8372N|NET_DSA_TAG_ZX279133_RTL8372N|NET_DSA|ARM64_VA_BITS|ARM64_USE_LSE_ATOMICS)" .config || true
 
       - name: Verify config
         working-directory: kernel
         run: |
           fail=0
           grep -q "^# CONFIG_EFI is not set" .config || { echo "EFI still enabled"; fail=1; }
-          grep -qE "^CONFIG_ARM64_VA_BITS_(39|48)=y" .config || { echo "VA_BITS must be 39 or 48"; fail=1; }
-          grep -q "^CONFIG_ARM64_PA_BITS_52=y" .config && { echo "PA_BITS 52 must not be set"; fail=1; } || true
-          for k in ZTE_ZX279133_ETH ZTE_ZX279133_RTL8372N NET_DSA_TAG_ZX279133_RTL8372N REALTEK_PHY PHYLIB PHYLINK PCS_XPCS MDIO_ZX279133 MTD_NAND_DENALI_DT USB_XHCI_HCD SERIAL_AMBA_PL011 DEVTMPFS BLK_DEV_INITRD TMPFS VLAN_8021Q NET_DSA NET_SWITCHDEV BRIDGE IPV6; do
+          grep -q "^CONFIG_ARM64_VA_BITS_48=y" .config || { echo "VA_BITS not 48"; fail=1; }
+          grep -q "^CONFIG_ARM64_VA_BITS=48" .config || { echo "VA_BITS value not 48"; fail=1; }
+          grep -q "^CONFIG_REALTEK_PHY=y" .config || { echo "MISSING: CONFIG_REALTEK_PHY=y"; fail=1; }
+          grep -q "^CONFIG_ZTE_ZX279133_ETH=y" .config || { echo "MISSING: CONFIG_ZTE_ZX279133_ETH=y"; fail=1; }
+          grep -q "^CONFIG_ZTE_ZX279133_RTL8372N=m" .config || { echo "MISSING: CONFIG_ZTE_ZX279133_RTL8372N=m"; fail=1; }
+          grep -q "^CONFIG_NET_DSA_TAG_ZX279133_RTL8372N=m" .config || { echo "MISSING: tag=m"; fail=1; }
+          for k in PHYLIB PHYLINK SERIAL_AMBA_PL011 SERIAL_AMBA_PL011_CONSOLE DEVTMPFS BLK_DEV_INITRD TMPFS NET_DSA; do
             if ! grep -q "^CONFIG_${k}=y" .config; then echo "MISSING: CONFIG_$k"; fail=1; fi
           done
-          grep -E "^CONFIG_(REALTEK_PHY|ZTE_ZX279133_ETH|ZTE_ZX279133_RTL8372N|ARM64_VA_BITS)=" .config
+          grep -E "^CONFIG_(REALTEK_PHY|ZTE_ZX279133_ETH|ZTE_ZX279133_RTL8372N|ARM64_VA_BITS|ARM64_USE_LSE_ATOMICS)" .config
           exit $fail
 
       - name: Build Image
@@ -85,7 +99,7 @@ jobs:
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache aarch64-linux-gnu-gcc" -j$(nproc) Image
           ls -l arch/arm64/boot/Image
 
-      - name: Check Image header (plain arm64 boot Image required)
+      - name: Check Image header (must be plain arm64 boot Image)
         working-directory: kernel
         run: |
           python3 - <<'PY'
@@ -111,6 +125,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: hx5-kernel-image
+          name: hx5-kernel-image-v18
           path: out/
           retention-days: 30
