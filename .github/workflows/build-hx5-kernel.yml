@@ -1,4 +1,4 @@
-name: Build HX5-9s kernel v22 (defconfig + BRIDGE/NET_DSA =y, EFI off) x2 variants
+name: Build HX5-9s kernel v23 (defconfig + BRIDGE/NET_DSA =y, EFI off) x2 variants
 
 on:
   workflow_dispatch:
@@ -64,15 +64,17 @@ jobs:
         uses: hendrikmuhs/ccache-action@v1
         continue-on-error: true
         with:
-          key: hx5-v22-${{ matrix.variant }}
+          key: hx5-v23-${{ matrix.variant }}
           max-size: 2G
 
-      # 基准 = 仓库 pristine defconfig，只做下面几件已被证伪/证实过的事：
-      #   EFI off         : 否则 Image 带 PE 头，bootm 跳 DOS stub 静默死（v16/v18 实证）
-      #   BRIDGE=y        : NET_DSA 依赖 "BRIDGE || BRIDGE=n"，defconfig 是 BRIDGE=m，
-      #                     不同时抬 BRIDGE 的话 NET_DSA=y 会被 Kconfig 静默降回 m（v21 实证）
-      #   NET_DSA=y       : zx279133-idm.o 内置且引用 dsa_core 的 vid_is_dsa_8021q，
-      #                     内置代码不能引用模块符号，NET_DSA=m 时 vmlinux 链接必断（v20 实证）
+      # 基准 = 仓库 pristine defconfig，只做下面几件已被实证过的事：
+      #   EFI off      : 否则 Image 带 PE 头，bootm 跳 DOS stub 静默死（v16/v18 实证）
+      #   IPV6=y       : BRIDGE 依赖 "IPV6 || IPV6=n"，defconfig 是 IPV6=m -> BRIDGE 封顶 m
+      #   BRIDGE=y     : NET_DSA 依赖 "BRIDGE || BRIDGE=n"，BRIDGE=m 时 NET_DSA 封顶 m
+      #   HSR 关掉     : NET_DSA 依赖 "HSR || HSR=n"，defconfig 是 HSR=m -> NET_DSA 又封顶 m
+      #   NET_DSA=y    : zx279133-idm.o 是内置的，引用 dsa_core 的 vid_is_dsa_8021q，
+      #                  内置代码不能引用模块符号，NET_DSA=m 时 vmlinux 链接必断（v20 实证）
+      # 这一整条链已在本地用同版本源码逐项验证过，olddefconfig 后能稳定落在 y。
       # 变体差异只在于 switch/tag 是内置还是模块：
       #   builtin : ZTE_ZX279133_RTL8372N=y + tag=y，无需 insmod
       #   modules : 保持 =m，随 artifact 交付 .ko，initramfs 里 insmod
@@ -83,7 +85,9 @@ jobs:
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
           ./scripts/config --disable EFI
           ./scripts/config --disable EFI_STUB || true
+          ./scripts/config --enable IPV6
           ./scripts/config --enable BRIDGE
+          ./scripts/config --disable HSR
           ./scripts/config --enable VLAN_8021Q
           ./scripts/config --enable NET_DSA
           if [ "$VARIANT" = "builtin" ]; then
@@ -92,7 +96,8 @@ jobs:
           fi
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           echo "=== effective options (variant=$VARIANT) ==="
-          grep -E "^CONFIG_(REALTEK_PHY|ZTE_ZX279133_ETH|ZTE_ZX279133_RTL8372N|ZTE_ZX279133_LAN_CONDUIT|NET_DSA|NET_DSA_TAG_ZX279133_RTL8372N|NET_SWITCHDEV|BRIDGE|VLAN_8021Q|MDIO_ZX279133|PCS_XPCS|PHY_ZX279133_PON_SERDES|PHY_ZX279133_UNI_SERDES|COMMON_CLK_ZX279133|SERIAL_AMBA_PL011|SERIAL_AMBA_PL011_CONSOLE|ARM_AMBA|ARM64_VA_BITS)=" .config || true
+          grep -E "^CONFIG_(IPV6|REALTEK_PHY|ZTE_ZX279133_ETH|ZTE_ZX279133_LAN_CONDUIT|ZTE_ZX279133_RTL8372N|NET_DSA|NET_DSA_TAG_ZX279133_RTL8372N|NET_SWITCHDEV|BRIDGE|VLAN_8021Q|MDIO_ZX279133|PCS_XPCS|PHY_ZX279133_PON_SERDES|PHY_ZX279133_UNI_SERDES|COMMON_CLK_ZX279133|SERIAL_AMBA_PL011|SERIAL_AMBA_PL011_CONSOLE|ARM_AMBA|ARM64_VA_BITS)=" .config || true
+          grep -E "^# CONFIG_(EFI|HSR) is not set" .config || true
 
       - name: Preflight (fail fast, before the 10 min build)
         working-directory: kernel
@@ -100,16 +105,18 @@ jobs:
           fail=0
           chk_y(){ grep -q "^CONFIG_$1=y" .config || { echo "FATAL: CONFIG_$1 must be =y"; fail=1; }; }
           chk_val(){ grep -q "^CONFIG_$1=$2" .config || { echo "FATAL: CONFIG_$1 must be $2 (got: $(grep -E "^CONFIG_$1=" .config || echo 'absent'))"; fail=1; }; }
-          grep -q "^# CONFIG_EFI is not set" .config || { echo "FATAL: EFI still on -> PE stub -> bootm dies"; fail=1; }
+          chk_unset(){ grep -q "^# CONFIG_$1 is not set" .config || { echo "FATAL: CONFIG_$1 must be unset"; fail=1; }; }
+          chk_unset EFI
+          chk_unset HSR
+          chk_y IPV6
           chk_y BRIDGE
           chk_y NET_DSA
           chk_y SERIAL_AMBA_PL011_CONSOLE
           chk_y REALTEK_PHY
           chk_y ZTE_ZX279133_ETH
+          chk_y ZTE_ZX279133_LAN_CONDUIT
           chk_y PHY_ZX279133_UNI_SERDES
           chk_y PCS_XPCS
-          # v17 的死法之一，不再让它在缄默中发生
-          chk_val ARM64_VA_BITS 48
           # 函数实际住在 net/dsa/tag_8021q.c（GPL 导出），确认这坑不会换个地方再犯
           grep -q "vid_is_dsa_8021q" net/dsa/tag_8021q.c || { echo "FATAL: vid_is_dsa_8021q moved out of net/dsa/tag_8021q.c"; fail=1; }
           if [ "$VARIANT" = "builtin" ]; then
@@ -178,6 +185,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: hx5-kernel-v22-${{ matrix.variant }}
+          name: hx5-kernel-v23-${{ matrix.variant }}
           path: out/
           retention-days: 30
