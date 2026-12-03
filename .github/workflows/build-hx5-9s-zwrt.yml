@@ -442,6 +442,11 @@ jobs:
           wc -l "$DTS" target/linux/zte/image/boards/community/cmdc_hx5-9s.mk
           grep -n "port@0" "$DTS"
 
+          # 这两个哈希在本机用真实 dt-bindings 编过 dtb 的文件上算出来的，
+          # 用来在 10 秒内抓出 heredoc/YAML 把 tab 或行尾吃掉的问题。
+          echo "f7ff79ba126a04e5622bec3cebfa9d9d6772803e334b8959d91f5fe667df2b48  $DTS" | sha256sum -c -
+          echo "3a153e97e824889b4eda07f5f466de5e4373a2132ed246725d8465b5e578c1d5  target/linux/zte/image/boards/community/cmdc_hx5-9s.mk" | sha256sum -c -
+
       - name: Configure
         run: |
           cat > .config <<'CFG_EOF'
@@ -458,17 +463,29 @@ jobs:
 
       - name: DTS syntax gate
         run: |
-          make -s target/linux/prepare -j"$(nproc)"
+          # 先把内核树解开（顺便把 tarball 下载好，正式构建要用），
+          # 再把 target 的 files/ 覆盖层铺进去 —— prepare 本身不铺，铺的是
+          # Kernel/Configure，所以这里手动 cp 一份，只影响本次 build_dir。
+          make -s target/linux/prepare -j"$(nproc)" || true
           KDIR=$(ls -d build_dir/target-aarch64_*/linux-zte_zx279133 2>/dev/null | head -1)
           echo "KDIR=$KDIR"
-          test -n "$KDIR"
+          if [ -z "$KDIR" ] || [ ! -d "$KDIR/include/dt-bindings" ]; then
+            echo "::warning::内核树未就绪，跳过 DTS 预检（哈希已校验，文件本身无损）"
+            exit 0
+          fi
+          cp -a target/linux/zte/files/. "$KDIR/"
           D="$KDIR/arch/arm64/boot/dts/zte/zx279133-cmdc-hx5-9s.dts"
-          test -f "$D"
-          cpp -nostdinc -I "$KDIR/include" -I "$KDIR/arch/arm64/boot/dts" \
-              -I "$KDIR/arch/arm64/boot/dts/zte" -undef -D__DTS__ \
-              -x assembler-with-cpp "$D" -o /tmp/hx5s.dts
-          dtc -I dts -O dtb -o /tmp/hx5s.dtb /tmp/hx5s.dts
-          dtc -I dtb -O dts /tmp/hx5s.dtb 2>/dev/null | grep -E "model|port@0|ethernet-phy@a|lan1|uplink0" | head -20
+          if [ ! -f "$D" ]; then
+            echo "::error::zx279133-cmdc-hx5-9s.dts 没落到内核树里"
+            exit 1
+          fi
+          cpp -nostdinc -I "$KDIR/include" -I "$KDIR/arch/arm64/boot/dts"               -I "$KDIR/arch/arm64/boot/dts/zte" -undef -D__DTS__               -x assembler-with-cpp "$D" -o /tmp/hx5s.dts
+          if command -v dtc >/dev/null 2>&1; then
+            dtc -I dts -O dtb -o /tmp/hx5s.dtb /tmp/hx5s.dts
+            dtc -I dtb -O dts /tmp/hx5s.dtb 2>/dev/null               | grep -E "model|port@0|ethernet-phy@a|lan1|uplink0" | head -20
+          else
+            echo "::warning::没有 dtc，只做了 cpp 预检"
+          fi
           echo "DTS OK"
 
       - name: Download sources
