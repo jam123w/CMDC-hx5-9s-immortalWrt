@@ -470,6 +470,30 @@ jobs:
             exit 1
           }
 
+      # ------------------------------------------------- observability（本轮唯一改动）
+      # 只改两处内核配置，DTS / 驱动行为一律不动：
+      #   1) 关掉 CONFIG_CMDLINE_FORCE：现在它把 U-Boot 传的 bootargs 整条丢弃，
+      #      rdinit=/bin/sh、panic=30、ignore_loglevel 都传不进去。关掉后每次定位
+      #      只要串口重启（约 2 分钟），不用再烧一轮 40 分钟的构建。
+      #   2) PANIC_TIMEOUT 1 -> 30：panic 后先把栈打满串口再重启（现在 1 秒就重启，
+      #      日志经常断在半行）。
+      - name: Patch kernel config (observability)
+        run: |
+          set -euo pipefail
+          KCFG=target/linux/zte/zx279133/config-7.3
+          test -f "$KCFG" || { echo "::error::$KCFG 不存在"; exit 1; }
+          # 1) 把内置 cmdline 的强制模式换成 bootloader 模式
+          sed -i 's/^CONFIG_CMDLINE_FORCE=y$/# CONFIG_CMDLINE_FORCE is not set/' "$KCFG"
+          sed -i 's/^# CONFIG_CMDLINE_FROM_BOOTLOADER is not set$/CONFIG_CMDLINE_FROM_BOOTLOADER=y/' "$KCFG"
+          # 2) panic 后停 30 秒再重启
+          sed -i 's/^CONFIG_PANIC_TIMEOUT=.*$/CONFIG_PANIC_TIMEOUT=30/' "$KCFG"
+          echo "--- 改后 ---"
+          grep -n 'CONFIG_CMDLINE\|CONFIG_PANIC_TIMEOUT' "$KCFG" || true
+          grep -q '^CONFIG_CMDLINE_FROM_BOOTLOADER=y$' "$KCFG" || { echo "::error::CMDLINE_FROM_BOOTLOADER 没设成 y"; exit 1; }
+          grep -q '^# CONFIG_CMDLINE_FORCE is not set$' "$KCFG" || { echo "::error::CMDLINE_FORCE 没关掉"; exit 1; }
+          grep -q '^CONFIG_PANIC_TIMEOUT=30$' "$KCFG" || { echo "::error::PANIC_TIMEOUT 没改成 30"; exit 1; }
+          echo "KCFG_GATE: PASS"
+
       - name: Install feeds
         run: |
           # feeds.conf.default 里有 4 个 feed，全部 pin 到指定 commit：
@@ -673,6 +697,21 @@ jobs:
             fi
           done
           echo
+          echo
+          echo "=== 内核 config 自检（本轮关键：cmdline 控制权 / panic 延时）==="
+          KC=$(ls -d build_dir/target-aarch64_*/linux-zte_zx279133/.config 2>/dev/null | head -1 || true)
+          if [ -n "${KC:-}" ] && [ -f "$KC" ]; then
+            grep -E '^CONFIG_CMDLINE|^# CONFIG_CMDLINE|^CONFIG_PANIC_TIMEOUT' "$KC" || true
+            if grep -q '^CONFIG_CMDLINE_FORCE=y$' "$KC"; then
+              echo "::error::编出来的内核仍然是 CMDLINE_FORCE=y，bootargs 依旧无效，本轮观测目的落空"
+            elif grep -q '^CONFIG_PANIC_TIMEOUT=30$' "$KC"; then
+              echo "KCONFIG_GATE: PASS（bootargs 生效 + panic 停留 30s）"
+            else
+              echo "::error::PANIC_TIMEOUT 没到 30，panic 日志还会被截断"
+            fi
+          else
+            echo "::warning::找不到内核 .config，跳过 KCONFIG_GATE"
+          fi
           echo "=== arm64 Image / dtb 尺寸 ==="
           ls -l build_dir/target-aarch64_*/linux-zte_zx279133/arch/arm64/boot/Image 2>/dev/null || true
           ls -l build_dir/target-aarch64_*/linux-zte_zx279133/arch/arm64/boot/dts/zte/*hx5* 2>/dev/null || true
