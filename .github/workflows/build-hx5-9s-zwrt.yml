@@ -447,6 +447,29 @@ jobs:
           echo "f7ff79ba126a04e5622bec3cebfa9d9d6772803e334b8959d91f5fe667df2b48  $DTS" | sha256sum -c -
           echo "3a153e97e824889b4eda07f5f466de5e4373a2132ed246725d8465b5e578c1d5  target/linux/zte/image/boards/community/cmdc_hx5-9s.mk" | sha256sum -c -
 
+          # ==== 关键：image/Makefile 并不 include boards/community/ ====
+          # pon-onus.mk 顶部注释写着 "auto-included by image/Makefile with zero
+          # edits"，但实测 image/Makefile 只 include 了 sr1010.mk / routers.mk /
+          # pon-onus.mk 三个文件，boards/community/*.mk 从来没被解析过。
+          # 于是 Kconfig 里根本没有 cmdc_hx5-9s 这个 profile，上一轮 .config 里
+          # 那行 DEVICE 被 defconfig 静默丢掉，最后编出的是 HX5-9saLite
+          # （DTB compatible = cmdc,hx5-9salite，lan1 走 &nppt 的 2.5G 路径）。
+          # 必须自己把这个 include 挂到 BuildImage 之前。
+          python3 - <<'PY'
+          p = 'target/linux/zte/image/Makefile'
+          s = open(p).read()
+          inc = 'include boards/community/cmdc_hx5-9s.mk'
+          if inc not in s:
+              s = s.replace('$(eval $(call BuildImage))',
+                            inc + '\n$(eval $(call BuildImage))')
+              open(p, 'w').write(s)
+          PY
+          tail -4 target/linux/zte/image/Makefile
+          grep -q 'boards/community/cmdc_hx5-9s.mk' target/linux/zte/image/Makefile || {
+            echo "::error::image/Makefile 没接上 cmdc_hx5-9s.mk，编出来一定不是本机型"
+            exit 1
+          }
+
       - name: Install feeds
         run: |
           # feeds.conf.default 里有 4 个 feed，全部 pin 到指定 commit：
@@ -475,14 +498,38 @@ jobs:
           cat > .config <<'CFG_EOF'
           CONFIG_TARGET_zte=y
           CONFIG_TARGET_zte_zx279133=y
-          CONFIG_TARGET_zte_zx279133_DEVICE_cmdc_hx5-9s=y
-          CONFIG_TARGET_zte_zx279133_DEVICE_cmdc_hx5-9salite=y
+          CONFIG_TARGET_MULTI_PROFILE=y
+          CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_cmdc_hx5-9s=y
           CONFIG_TARGET_ROOTFS_INITRAMFS=y
           CFG_EOF
           sed -i 's/^ *//' .config
           make defconfig
-          echo "--- selected devices ---"
-          grep -E "DEVICE_cmdc_hx5|ROOTFS_INITRAMFS" .config
+          echo "--- Kconfig 里真正存在的 profile 符号 ---"
+          grep -E "config TARGET_(PROFILE|MULTI_PROFILE|DEVICE_)" tmp/.config-target.in 2>/dev/null | head -20 || true
+          echo "--- 选中的设备 ---"
+          grep -E "^CONFIG_TARGET_(PROFILE|MULTI_PROFILE|DEVICE_)" .config || true
+          # 兜底：如果这个 target 走的是单 profile 字符串选择，DEVICE 布尔被丢掉，
+          # 就直接把 CONFIG_TARGET_PROFILE 钉死再 defconfig 一次。
+          if ! grep -q "^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_cmdc_hx5-9s=y" .config; then
+            echo "::warning::DEVICE 布尔没生效，改用 CONFIG_TARGET_PROFILE 钉 profile"
+            sed -i 's/^CONFIG_TARGET_PROFILE=.*/CONFIG_TARGET_PROFILE="DEVICE_cmdc_hx5-9s"/' .config
+            grep -q "^CONFIG_TARGET_PROFILE=" .config || echo 'CONFIG_TARGET_PROFILE="DEVICE_cmdc_hx5-9s"' >> .config
+            make defconfig
+            grep -E "^CONFIG_TARGET_PROFILE=" .config || true
+          fi
+          # profile 没进 Kconfig 的话（上一轮就是这种情况），到这里 1 分钟就该炸，
+          # 不要再花 40 分钟编出一个别的板型的镜像。
+          # 注意别用裸 "cmdc_hx5-9s" 匹配：cmdc_hx5-9salite 也含这个前缀。
+          if grep -q "^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_cmdc_hx5-9salite=y" .config; then
+            echo "::error::aLite 仍然被选中 —— profile 注册没生效，停下，别编"
+            exit 1
+          fi
+          if ! grep -q "^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_cmdc_hx5-9s=y" .config \
+             && ! grep -q '^CONFIG_TARGET_PROFILE="DEVICE_cmdc_hx5-9s"' .config; then
+            echo "::error::cmdc_hx5-9s 没被选中 —— 上面打印的符号表就是真相，别再往下编"
+            exit 1
+          fi
+          echo "PROFILE_GATE: PASS"
           echo "--- 关键包 ---"
           grep -E "^CONFIG_PACKAGE_(luci|default-settings|default-settings-chn|dnsmasq|dropbear|firewall4|kmod-zte-npu)=" .config || true
           grep -q "^CONFIG_PACKAGE_luci=y" .config || echo "::warning::luci 没被选中，default-settings 很可能在 install 阶段再炸"
@@ -612,6 +659,18 @@ jobs:
             fi
             echo "--- FIT 结构 ---"
             fdtdump "$f" 2>/dev/null | grep -E "configurations|conf@|default|description|compression|load" | head -30 || true
+          done
+          echo
+          echo "=== 板型自检（镜像里 DTB 的 compatible）==="
+          for f in bin/targets/zte/zx279133/*.itb; do
+            [ -e "$f" ] || continue
+            if grep -a -q "cmdc,hx5-9salite" "$f"; then
+              echo "::error::$(basename "$f") 里是 HX5-9saLite 的 DTB，板型错了，别刷"
+            elif grep -a -q "cmdc,hx5-9s" "$f"; then
+              echo "BOARD_GATE: PASS（$(basename "$f") 的 DTB = cmdc,hx5-9s）"
+            else
+              echo "::error::$(basename "$f") 里找不到 cmdc,hx5-9s 的 compatible"
+            fi
           done
           echo
           echo "=== arm64 Image / dtb 尺寸 ==="
