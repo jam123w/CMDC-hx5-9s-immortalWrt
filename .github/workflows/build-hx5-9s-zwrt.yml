@@ -472,9 +472,8 @@ jobs:
 
       # ------------------------------------------ kernel config（观测 + 保命）
       # 1) 关掉 CONFIG_CMDLINE_FORCE：它原本把 U-Boot 传的 bootargs 整条丢弃。
-      #    关掉后可传 rdinit=/bin/sh、panic=30、ignore_loglevel，定位只需要串口重启。
       # 2) PANIC_TIMEOUT 1 -> 30：panic 后先把栈打满串口再重启。
-      # 3) WATCHDOG_NOWAYOUT=y：看门狗一旦启动不可停，shutdown 挂死也能被 60 秒硬复位。
+      # 3) WATCHDOG_NOWAYOUT=y：看门狗一旦启动不可停。
       - name: Patch kernel config (observability)
         run: |
           set -euo pipefail
@@ -492,98 +491,26 @@ jobs:
           grep -q '^CONFIG_WATCHDOG_NOWAYOUT=y$' "$KCFG" || { echo "::error::WATCHDOG_NOWAYOUT 没打开"; exit 1; }
           echo "KCFG_GATE: PASS"
 
-      # ------------------------------------------------ debug breadcrumbs
-      # 目的：把 npu-pon bring-up 的崩溃点收窄到某一行以内。
-      # 全部是 pr_err，不动控制流；锚点断言唯一命中，对不上 1 分钟内就失败。
-      # 新建文件 hunk 头的 +1,N 会同步重算，避免 patch 判 corrupt。
-      - name: Instrument GE bring-up (debug prints)
+      # ------------------------------------------------ 调试面包屑补丁
+      # 关键：330 是「整文件新建」的补丁，406/428 之后还要在同一批文件上改代码。
+      # 往 330 里插行会打乱 406 的上下文（上一版就是这么把 build 打挂的）。
+      # 所以这里不动任何现有补丁，改为落地一个编号 999、排序最末的独立补丁：
+      # 它的上下文取自「330+406+428 全部应用后」的真实文件，前面谁都不受影响。
+      # 14 处 pr_err，只打印、不改控制流。
+      - name: Add debug breadcrumb patch (999, applied last)
         run: |
-          python3 - <<'PY'
-          import re, sys
-          p = "target/linux/zte/patches-7.3/330-net-zx279133-npu-datapath.patch"
-          s = open(p, encoding="utf-8", errors="surrogateescape").read()
-          orig_len = len(s)
-
-          def sub(old, new, tag):
-              global s
-              n = s.count(old)
-              if n != 1:
-                  print("::error::anchor %s count=%d" % (tag, n))
-                  sys.exit(1)
-              s = s.replace(old, new, 1)
-
-          sub("+\teth->hardware_prepared = true;\n+\tif (eth->multi_port_mode) {\n",
-              "+\teth->hardware_prepared = true;\n"
-              "+\tpr_err(\"DBGHP multi=%d host_if=%d pw=%d\\n\", eth->multi_port_mode,\n"
-              "+\t       eth->host_interface, (int)eth->serdes_powered);\n"
-              "+\tif (eth->multi_port_mode) {\n", "hp_multi")
-
-          sub("+\t\t\tu8 mac_idx = eth->phys_ports[p].mac_index;\n",
-              "+\t\t\tu8 mac_idx = eth->phys_ports[p].mac_index;\n"
-              "+\t\t\tpr_err(\"DBGPORT p=%d mac=%u ndev=%d link=%d\\n\", p, mac_idx,\n"
-              "+\t\t\t       !!READ_ONCE(eth->phys_ports[p].ndev),\n"
-              "+\t\t\t       !!eth->phys_ports[p].link_up);\n", "port_state")
-
-          sub("+\t\t}\n+\t}\n+\tzx279133_xmac_stats_start(eth);\n",
-              "+\t\t}\n+\t}\n"
-              "+\tpr_err(\"DBGHP loop done, stats+ptp next\\n\");\n"
-              "+\tzx279133_xmac_stats_start(eth);\n", "hp_loop_end")
-
-          sub("+\tvoid __iomem *runt_reg = eth->base + 0x0034 + 4 * smac_idx;\n+\tu32 val;\n",
-              "+\tvoid __iomem *runt_reg = eth->base + 0x0034 + 4 * smac_idx;\n+\tu32 val;\n"
-              "+\tpr_err(\"DBGSMAC enter idx=%u\\n\", smac_idx);\n", "smac_enter")
-
-          sub("+\twritel(val & ~ZX279133_SMAC_RESET_BIT(smac_idx), reset);\n+\tusleep_range(1718, 1818);\n",
-              "+\twritel(val & ~ZX279133_SMAC_RESET_BIT(smac_idx), reset);\n"
-              "+\tpr_err(\"DBGSMAC reset-assert idx=%u\\n\", smac_idx);\n"
-              "+\tusleep_range(1718, 1818);\n", "smac_assert")
-
-          sub("+\twritel(val | ZX279133_SMAC_RESET_BIT(smac_idx), reset);\n",
-              "+\twritel(val | ZX279133_SMAC_RESET_BIT(smac_idx), reset);\n"
-              "+\tpr_err(\"DBGSMAC reset-release idx=%u\\n\", smac_idx);\n", "smac_release")
-
-          sub("+\twritel(readl(smac + 0x0d30) | BIT(5), smac + 0x0d30);\n",
-              "+\twritel(readl(smac + 0x0d30) | BIT(5), smac + 0x0d30);\n"
-              "+\tpr_err(\"DBGSMAC done idx=%u\\n\", smac_idx);\n", "smac_done")
-
-          sub("+\tu32 conf = 0x00fa2203; /* Includes RX_EN (BIT 0) | TX_EN (BIT 1) */\n+\tu32 val;\n",
-              "+\tu32 conf = 0x00fa2203; /* Includes RX_EN (BIT 0) | TX_EN (BIT 1) */\n+\tu32 val;\n"
-              "+\tpr_err(\"DBGLINK enter idx=%u speed=%d dup=%d\\n\", smac_idx, speed, duplex);\n", "link_enter")
-
-          sub("+\treadl_poll_timeout(eth->base + ZX279133_SMAC_SOPC_READY(smac_idx),\n",
-              "+\tpr_err(\"DBGLINK poll idx=%u\\n\", smac_idx);\n"
-              "+\treadl_poll_timeout(eth->base + ZX279133_SMAC_SOPC_READY(smac_idx),\n", "link_poll")
-
-          # 新建文件的 hunk 头 +1,N 必须同步重算，否则 patch 判 corrupt
-          lines = s.split("\n")
-          out = []
-          fixed = 0
-          i = 0
-          while i < len(lines):
-              ln = lines[i]
-              m = re.match(r"(@@ -0,0 \+1,)(\d+)( @@)", ln)
-              if not m:
-                  out.append(ln)
-                  i += 1
-                  continue
-              j = i + 1
-              cnt = 0
-              while j < len(lines):
-                  nxt = lines[j]
-                  if nxt.startswith("@@") or nxt.startswith("diff --git") or nxt.startswith("--- ") or nxt.startswith("+++ "):
-                      break
-                  if nxt.startswith("+"):
-                      cnt += 1
-                  j += 1
-              out.append(m.group(1) + str(cnt) + m.group(3))
-              if cnt != int(m.group(2)):
-                  fixed += 1
-              i += 1
-          s = "\n".join(out)
-          open(p, "w", encoding="utf-8", errors="surrogateescape").write(s)
-          print("DBG_INJECT: OK %d -> %d bytes, hunk counts fixed = %d" % (orig_len, len(s), fixed))
-          print("DBG_MARKERS:", s.count("DBGHP") + s.count("DBGPORT") + s.count("DBGSMAC") + s.count("DBGLINK"))
-          PY
+          set -euo pipefail
+          PD=target/linux/zte/patches-7.3
+          test -f "$PD/330-net-zx279133-npu-datapath.patch" || { echo "::error::330 不存在"; exit 1; }
+          echo 'LS0tIGEvZHJpdmVycy9uZXQvZXRoZXJuZXQvenRlL3p4Mjc5MTMzLW1haW4uYworKysgYi9kcml2ZXJzL25ldC9ldGhlcm5ldC96dGUvengyNzkxMzMtbWFpbi5jCkBAIC0yNTYsNyArMjU2LDEwIEBACiAJZXRoLT5zZXJkZXNfaW50ZXJmYWNlID0gZXRoLT5ob3N0X2ludGVyZmFjZTsKIAl1c2xlZXBfcmFuZ2UoMjAwMCwgMjUwMCk7CiAJZXRoLT5oYXJkd2FyZV9wcmVwYXJlZCA9IHRydWU7CisJcHJfZXJyKCJEQkdIUCBwcmUtd2lmaSBtdWx0aT0lZCBob3N0X2lmPSVkXG4iLCBldGgtPm11bHRpX3BvcnRfbW9kZSwKKwkgICAgICAgZXRoLT5ob3N0X2ludGVyZmFjZSk7CiAJengyNzkxMzNfd2lmaV9od19yZXByb2dyYW1fbG9ja2VkKGV0aCk7CisJcHJfZXJyKCJEQkdIUCBwb3N0LXdpZmktcmV0XG4iKTsKIAlpZiAoZXRoLT5tdWx0aV9wb3J0X21vZGUpIHsKIAkJaW50IHA7CiAJCXUzMiB2YWw7CkBAIC0yNjcsNiArMjcwLDkgQEAKIAkJICAgICAgIGV0aC0+YmFzZSArIFpYMjc5MTMzX0dFUEhZX1JFRkNMS19SRUcpOwogCQlmb3IgKHAgPSAwOyBwIDwgQVJSQVlfU0laRShldGgtPnBoeXNfcG9ydHMpOyBwKyspIHsKIAkJCXU4IG1hY19pZHggPSBldGgtPnBoeXNfcG9ydHNbcF0ubWFjX2luZGV4OworCQkJcHJfZXJyKCJEQkdQT1JUIHA9JWQgbWFjPSV1IG5kZXY9JWQgbGluaz0lZFxuIiwgcCwgbWFjX2lkeCwKKwkJCSAgICAgICAhIVJFQURfT05DRShldGgtPnBoeXNfcG9ydHNbcF0ubmRldiksCisJCQkgICAgICAgISFldGgtPnBoeXNfcG9ydHNbcF0ubGlua191cCk7CiAKIAkJCWlmICghUkVBRF9PTkNFKGV0aC0+cGh5c19wb3J0c1twXS5uZGV2KSkKIAkJCQljb250aW51ZTsKQEAgLTI3OSw4ICsyODUsMTEgQEAKIAkJfQogCQltdXRleF91bmxvY2soJmV0aC0+eG1hY19sb2NrKTsKIAl9CisJcHJfZXJyKCJEQkdIUCBsb29wIGV4aXQsIHN0YXRzIG5leHRcbiIpOwogCXp4Mjc5MTMzX3htYWNfc3RhdHNfc3RhcnQoZXRoKTsKKwlwcl9lcnIoIkRCR0hQIHhtYWNfc3RhdHNfc3RhcnQgb2tcbiIpOwogCXp4Mjc5MTMzX3B0cF9zdGFydChldGgpOworCXByX2VycigiREJHSFAgcHRwX3N0YXJ0IG9rXG4iKTsKIAlpZiAoZXRoLT5tdWx0aV9wb3J0X21vZGUpCiAJCXp4Mjc5MTMzX3dhbl9wb3J0X3NjaGVkdWxlX3N5bmMoZXRoKTsKIAotLS0gYS9kcml2ZXJzL25ldC9ldGhlcm5ldC96dGUvengyNzkxMzMtbWFjLmMKKysrIGIvZHJpdmVycy9uZXQvZXRoZXJuZXQvenRlL3p4Mjc5MTMzLW1hYy5jCkBAIC03MjksNiArNzI5LDcgQEAKIAl2b2lkIF9faW9tZW0gKnVuaV9yZWcgPSBldGgtPmJhc2UgKyAweDAwMTQgKyA0ICogc21hY19pZHg7CiAJdm9pZCBfX2lvbWVtICpydW50X3JlZyA9IGV0aC0+YmFzZSArIDB4MDAzNCArIDQgKiBzbWFjX2lkeDsKIAl1MzIgdmFsOworCXByX2VycigiREJHU01BQyBlbnRlciBpZHg9JXVcbiIsIHNtYWNfaWR4KTsKIAogCS8qIEVuc3VyZSAyNU1IeiByZWZlcmVuY2UgY2xvY2sgaXMgZW5hYmxlZCBmb3IgaW50ZXJuYWwgR0VQSFlzICovCiAJdmFsID0gcmVhZGwoZXRoLT5iYXNlICsgWlgyNzkxMzNfR0VQSFlfUkVGQ0xLX1JFRyk7CkBAIC03NTcsOSArNzU4LDEyIEBACiAJengyNzkxMzNfc21hY19zdGF0c19wcmVfcmVzZXQoZXRoLCBzbWFjX2lkeCk7CiAJdmFsID0gcmVhZGwocmVzZXQpOwogCXdyaXRlbCh2YWwgJiB+WlgyNzkxMzNfU01BQ19SRVNFVF9CSVQoc21hY19pZHgpLCByZXNldCk7CisJcHJfZXJyKCJEQkdTTUFDIGFzc2VydCBpZHg9JXVcbiIsIHNtYWNfaWR4KTsKIAl1c2xlZXBfcmFuZ2UoMTcxOCwgMTgxOCk7CiAJd3JpdGVsKHZhbCB8IFpYMjc5MTMzX1NNQUNfUkVTRVRfQklUKHNtYWNfaWR4KSwgcmVzZXQpOworCXByX2VycigiREJHU01BQyByZWxlYXNlIGlkeD0ldVxuIiwgc21hY19pZHgpOwogCXp4Mjc5MTMzX3NtYWNfc3RhdHNfcG9zdF9yZXNldChldGgsIHNtYWNfaWR4KTsKKwlwcl9lcnIoIkRCR1NNQUMgcG9zdC1yZXNldCBpZHg9JXVcbiIsIHNtYWNfaWR4KTsKIAogCS8qIFZlbmRvciBzdWItcmVnaXN0ZXIgaW5pdGlhbGl6YXRpb24gZnJvbSBucHB0X3NtYWNfaW5pdCgweGRhMWMpICovCiAJd3JpdGVsKDB4MDAwMDNmZmYsIHNtYWMgKyAweDAwMDQpOwpAQCAtNzczLDYgKzc3Nyw3IEBACiAJLyogUmUtZW5hYmxlIFNPUEMgYXV0byBnYXRlICovCiAJdmFsID0gcmVhZGwoZXRoLT5iYXNlICsgMHgwMGI4KTsKIAl3cml0ZWwodmFsIHwgQklUKDQpLCBldGgtPmJhc2UgKyAweDAwYjgpOworCXByX2VycigiREJHU01BQyBkb25lIGlkeD0ldVxuIiwgc21hY19pZHgpOwogfQogCiB2b2lkIHp4Mjc5MTMzX3NtYWNfbGlua191cChzdHJ1Y3QgengyNzkxMzNfZXRoICpldGgsIHVuc2lnbmVkIGludCBzbWFjX2lkeCwKQEAgLTc4MSw2ICs3ODYsNyBAQAogCXZvaWQgX19pb21lbSAqc21hYyA9IGV0aC0+YmFzZSArIFpYMjc5MTMzX1NNQUNfQkFTRShzbWFjX2lkeCk7CiAJdTMyIGNvbmYgPSAweDAwZmEyMjAzOyAvKiBJbmNsdWRlcyBSWF9FTiAoQklUIDApIHwgVFhfRU4gKEJJVCAxKSAqLwogCXUzMiB2YWw7CisJcHJfZXJyKCJEQkdMSU5LIGVudGVyIGlkeD0ldSBzcD0lZCBkdXA9JWRcbiIsIHNtYWNfaWR4LCBzcGVlZCwgZHVwbGV4KTsKIAogCXp4Mjc5MTMzX3NtYWNfaW5pdChldGgsIHNtYWNfaWR4KTsKIApAQCAtODIzLDEwICs4MjksMTIgQEAKIAl3cml0ZWwodmFsLCBldGgtPmJhc2UgKyAweDM0M2YwKTsKIAogCS8qIFBvbGwgU09QQyByZWFkeSBhdCAweDM0Mjk0ICsgNCpzbWFjX2lkeCwgdGhlbiBlbmFibGUgU09QQyBzZW5kICovCisJcHJfZXJyKCJEQkdMSU5LIHBvbGwgaWR4PSV1XG4iLCBzbWFjX2lkeCk7CiAJcmVhZGxfcG9sbF90aW1lb3V0KGV0aC0+YmFzZSArIFpYMjc5MTMzX1NNQUNfU09QQ19SRUFEWShzbWFjX2lkeCksCiAJCQkgICB2YWwsIHZhbCAmIEJJVCgwKSwgMTAwLCAxMDAwMCk7CiAJdXNsZWVwX3JhbmdlKDQyOTUsIDQzOTUpOwogCXdyaXRlbCgxLCBldGgtPmJhc2UgKyBaWDI3OTEzM19TTUFDX1NPUENfU0VORF9FTkFCTEUoc21hY19pZHgpKTsKKwlwcl9lcnIoIkRCR0xJTksgZG9uZSBpZHg9JXVcbiIsIHNtYWNfaWR4KTsKIAogCS8qIFJlLWVuYWJsZSBTT1BDIGF1dG8gZ2F0ZSAqLwogCXZhbCA9IHJlYWRsKGV0aC0+YmFzZSArIDB4MDBiOCk7Cg==' | base64 -d > "$PD/999-debug-bringup.patch"
+          test -s "$PD/999-debug-bringup.patch" || { echo "::error::999 补丁写出来是空的"; exit 1; }
+          N=$(grep -c 'pr_err("DBG' "$PD/999-debug-bringup.patch")
+          echo "999 补丁 $(wc -c < "$PD/999-debug-bringup.patch") 字节，打点 $N 处"
+          test "$N" -eq 14 || { echo "::error::999 打点数不是 14（实际 $N），别往下跑"; exit 1; }
+          LAST=$(ls "$PD" | tail -1)
+          echo "最后一个补丁是 $LAST"
+          test "$LAST" = "999-debug-bringup.patch" || { echo "::error::999 没有排在最后，会被后续补丁打脸"; exit 1; }
+          echo "DBGPATCH_GATE: PASS"
 
       - name: Install feeds
         run: |
@@ -789,9 +716,6 @@ jobs:
           done
           echo
           echo
-          echo "=== 内核树实际位置 ==="
-          ls -d build_dir/*/linux-*/ 2>/dev/null | head -5 || true
-          ls -d build_dir/*/linux-*/*/ 2>/dev/null | head -5 || true
           echo "=== 内核 config 自检（cmdline 控制权 / panic 延时 / 看门狗）==="
           KC=$(find build_dir -maxdepth 5 -path '*linux-zte_zx279133*' -name '.config' 2>/dev/null | head -1 || true)
           if [ -n "${KC:-}" ] && [ -f "$KC" ]; then
@@ -799,24 +723,24 @@ jobs:
             if grep -q '^CONFIG_CMDLINE_FORCE=y$' "$KC"; then
               echo "::error::编出来的内核仍是 CMDLINE_FORCE=y，bootargs 依旧无效"
             elif grep -q '^CONFIG_PANIC_TIMEOUT=30$' "$KC"; then
-              if grep -q '^CONFIG_WATCHDOG_NOWAYOUT=y$' "$KC"; then
-                echo "KCONFIG_GATE: PASS（bootargs 生效 + panic 30s + 看门狗不可停）"
-              else
-                echo "::warning::WATCHDOG_NOWAYOUT 在内核里没生效"
-              fi
+              grep -q '^CONFIG_WATCHDOG_NOWAYOUT=y$' "$KC" \
+                && echo "KCONFIG_GATE: PASS（bootargs 生效 + panic 30s + 看门狗不可停）" \
+                || echo "::warning::WATCHDOG_NOWAYOUT 在内核里没生效"
             else
               echo "::error::PANIC_TIMEOUT 没到 30，panic 日志还会被截断"
             fi
           else
             echo "::warning::找不到内核 .config，跳过 KCONFIG_GATE"
           fi
-          echo "=== 调试打点是否真的进了模块 ==="
-          DBG_HIT=$(grep -a -l "DBGHP" -r build_dir --include='*.ko' 2>/dev/null | head -3)
-          if [ -n "$DBG_HIT" ]; then
+          echo "=== 调试打点是否真的编进了模块 ==="
+          HIT_HP=$(grep -a -l "DBGHP" -r build_dir --include='*.ko' 2>/dev/null | head -3 || true)
+          HIT_MAC=$(grep -a -l "DBGSMAC" -r build_dir --include='*.ko' 2>/dev/null | head -3 || true)
+          if [ -n "$HIT_HP" ] && [ -n "$HIT_MAC" ]; then
             echo "DBG_GATE: PASS"
-            echo "$DBG_HIT"
+            echo "$HIT_HP"
+            echo "$HIT_MAC"
           else
-            echo "::error::构建产物里找不到 DBGHP 打点，这版等于白编"
+            echo "::error::产物里找不到打点（DBGHP='$HIT_HP' DBGSMAC='$HIT_MAC'），这版等于白编"
           fi
           echo "=== arm64 Image / dtb 尺寸 ==="
           find build_dir -maxdepth 6 -path '*linux-zte_zx279133*' \( -name Image -o -name 'zx279133-cmdc-hx5-9s.dtb' \) -printf '%s %p\n' 2>/dev/null | head -5 || true
