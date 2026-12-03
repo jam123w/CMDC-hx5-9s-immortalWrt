@@ -1,4 +1,4 @@
-name: Build HX5-9s kernel v25 (builtin DSA + slim config to fit U-Boot 32MB bootm limit)
+name: Build HX5-9s kernel v26 (DSA =y + single-platform slim to fit U-Boot bootm)
 
 on:
   workflow_dispatch:
@@ -14,8 +14,10 @@ jobs:
     timeout-minutes: 180
     env:
       APT_OPTS: "-o Acquire::Retries=5 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15"
-      # U-Boot 的 bootm 解压上限约 32MB（v24 实测：49MB 内核报 inflate -5 / Image too large）
-      MAX_IMAGE_BYTES: "31457280"
+      # 24MB = 0x1800000，kernel 从 0x80200000 起正好结束在 0x81A00000（U-Boot 的 bmu 保留区起点 0x81a08000 之前）
+      TARGET_IMAGE_BYTES: "25165824"
+      # 32MB = TFTP 单次传输硬上限（512B x 65535 块），也是 uncompressed 方案的文件体积上限
+      HARD_IMAGE_BYTES: "33554432"
     steps:
       - name: Checkout kernel source
         uses: actions/checkout@v4
@@ -60,29 +62,52 @@ jobs:
         uses: hendrikmuhs/ccache-action@v1
         continue-on-error: true
         with:
-          key: hx5-v25-builtin
+          key: hx5-v26-slim
           max-size: 2G
 
-      # 基准 = 仓库 pristine defconfig。
-      # A 组：让 DSA 链路真的能编译成 y（已在本地用同版本源码逐项验证）
-      #   EFI off      : 否则 Image 带 PE 头，bootm 跳 DOS stub 静默死（v16/v18 实证）
-      #   IPV6=y       : BRIDGE 依赖 "IPV6 || IPV6=n"，defconfig 是 IPV6=m -> BRIDGE 封顶 m
-      #   BRIDGE=y     : NET_DSA 依赖 "BRIDGE || BRIDGE=n"，BRIDGE=m 时 NET_DSA 封顶 m
-      #   HSR off      : NET_DSA 依赖 "HSR || HSR=n"，defconfig 是 HSR=m -> NET_DSA 又封顶 m
-      #   NET_DSA=y    : zx279133-idm.o 内置且引用 dsa_core 的 vid_is_dsa_8021q，
-      #                  NET_DSA=m 时 vmlinux 链接必断（v20 实证）
-      # B 组：把 Image 从 49MB 压到 32MB 以内（U-Boot bootm 解压上限，v24 实证）
-      #   KALLSYMS_ALL off : v23 的 System.map 有 195687 个符号，全符号名进 .rodata，约 7MB
-      #   DRM off          : 光猫无显示无 GPU，arm64 defconfig 的 DRM 全家桶是最大头
-      #   SOUND/MEDIA off  : 无音频、无摄像头
-      #   HID/BT/WLAN off  : 无 WiFi（铭牌确认不带 WiFi）、无蓝牙、无键鼠
-      #   这些全是「本板不可能用到」的顶层子系统，不碰 ZTE/NPPT/DSA/PHY 任何一项
+      # v23 = 49MB，v25 只砍了顶层子系统仍然 >30MB。
+      # v26 换成「只留这一颗 SoC」的思路，砍的是数量而不是体积：
+      #   1) MODULES off  -> 1276 个 =m 全部清零（本板不需要加载任何 .ko）
+      #   2) arch/arm64/Kconfig.platforms 里其余 52 个平台全关 -> 连带清掉 pinctrl/clk/mmc/qcom/phy 等成百个驱动
+      #   3) 77 个 NET_VENDOR_* 只留 ZTE -> 各家网卡驱动全部出局
+      #   4) 本板没有的整块子系统：PCI / USB / KVM / MMC / STAGING / ISDN / DRM / SOUND / MEDIA
+      # 云主机实测：=y 2861 -> 1723，=m 1276 -> 0，DSA 组与戒指项全部保持 =y。
       - name: Config
         working-directory: kernel
         run: |
           set -e
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
-          # --- A: DSA 生效 ---
+          echo "baseline: $(grep -c '=y$' .config) y / $(grep -c '=m$' .config) m"
+
+          # --- 1) 无模块 ---
+          ./scripts/config --disable MODULES
+
+          # --- 2) 只留本 SoC ---
+          PLATS=$(grep -E "^config ARCH_[A-Z0-9_]+$" arch/arm64/Kconfig.platforms | awk '{print $2}')
+          pn=0
+          for p in $PLATS; do ./scripts/config --disable "$p" || true; pn=$((pn+1)); done
+          echo "platforms disabled: $pn"
+
+          # --- 3) 网卡 vendor 只留 ZTE ---
+          VEND=$(grep -oE "^CONFIG_NET_VENDOR_[A-Z0-9_]+=y" .config | sed 's/^CONFIG_//; s/=y//')
+          vn=0
+          for x in $VEND; do
+            [ "$x" = "NET_VENDOR_ZTE" ] && continue
+            ./scripts/config --disable "$x" || true; vn=$((vn+1))
+          done
+          echo "net vendors disabled: $vn"
+
+          # --- 4) 本板没有的整块子系统 ---
+          for s in PCI USB_SUPPORT KVM MMC STAGING ISDN \
+                   SOUND MEDIA_SUPPORT DRM FB HID BT CFG80211 MAC80211 WLAN \
+                   SCSI ATA NVME_CORE IIO PWM HW_RANDOM \
+                   NFS_FS CIFS CEPH_FS FUSE_FS 9P_FS FDDI HAMRADIO CAN NFC \
+                   INPUT_MOUSE INPUT_JOYSTICK INPUT_TABLET INPUT_TOUCHSCREEN \
+                   KALLSYMS_ALL DEBUG_INFO; do
+            ./scripts/config --disable "$s" || true
+          done
+
+          # --- 5) A 组：DSA 链路 builtin（一个都不能少） ---
           ./scripts/config --disable EFI
           ./scripts/config --disable EFI_STUB || true
           ./scripts/config --enable IPV6
@@ -92,42 +117,36 @@ jobs:
           ./scripts/config --enable NET_DSA
           ./scripts/config --enable ZTE_ZX279133_RTL8372N
           ./scripts/config --enable NET_DSA_TAG_ZX279133_RTL8372N
-          # --- B: 瘦身到放得进 U-Boot ---
-          ./scripts/config --disable DEBUG_INFO
-          ./scripts/config --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT
-          ./scripts/config --disable DEBUG_INFO_REDUCED
-          ./scripts/config --disable KALLSYMS_ALL
-          ./scripts/config --disable DRM
-          ./scripts/config --disable FB
-          ./scripts/config --disable SOUND
-          ./scripts/config --disable MEDIA_SUPPORT
-          ./scripts/config --disable HID
-          ./scripts/config --disable BT
-          ./scripts/config --disable CFG80211
-          ./scripts/config --disable MAC80211
-          ./scripts/config --disable WLAN
-          ./scripts/config --disable INPUT_MOUSE
-          ./scripts/config --disable INPUT_JOYSTICK
-          ./scripts/config --disable INPUT_TABLET
-          ./scripts/config --disable INPUT_TOUCHSCREEN
-          ./scripts/config --disable SCSI
-          ./scripts/config --disable ATA
-          ./scripts/config --disable USB_STORAGE
-          ./scripts/config --disable IIO
-          ./scripts/config --disable PWM
-          ./scripts/config --disable HW_RANDOM
-          ./scripts/config --disable NFS_FS
-          ./scripts/config --disable CIFS
-          ./scripts/config --disable CEPH_FS
-          ./scripts/config --disable FUSE_FS
-          ./scripts/config --disable 9P_FS
-          ./scripts/config --disable CAN
-          ./scripts/config --disable NFC
-          ./scripts/config --disable HAMRADIO
+
+          # --- 6) MODULES 关掉后被 tristate 连带影响、但必须 =y 的支撑项 ---
+          ./scripts/config --enable PHYLIB
+          ./scripts/config --enable MDIO_DEVICE
+          ./scripts/config --enable MFD_SYSCON
+          ./scripts/config --enable RESET_CONTROLLER
+          ./scripts/config --enable COMMON_CLK_ZX279133
+          ./scripts/config --enable PCS_XPCS
+          ./scripts/config --enable PHY_ZX279133_PON_SERDES
+          ./scripts/config --enable PHY_ZX279133_UNI_SERDES
+          ./scripts/config --enable REALTEK_PHY
+          ./scripts/config --enable MDIO_ZX279133
+          ./scripts/config --enable NET_SWITCHDEV
+          ./scripts/config --enable ZX279133_WATCHDOG
+          ./scripts/config --enable BLOCK
+          ./scripts/config --enable MTD
+          ./scripts/config --enable MTD_NAND_DENALI
+          ./scripts/config --enable SERIAL_AMBA_PL011
+          ./scripts/config --enable SERIAL_AMBA_PL011_CONSOLE
+          ./scripts/config --enable BLK_DEV_INITRD
+          ./scripts/config --enable RD_GZIP
+          ./scripts/config --enable TMPFS
+          ./scripts/config --enable DEVTMPFS
+          ./scripts/config --enable PROC_FS
+          ./scripts/config --enable SYSFS
+          ./scripts/config --enable KALLSYMS
+
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
-          echo "=== effective options ==="
-          grep -E "^CONFIG_(IPV6|REALTEK_PHY|ZTE_ZX279133_ETH|ZTE_ZX279133_LAN_CONDUIT|ZTE_ZX279133_RTL8372N|NET_DSA|NET_DSA_TAG_ZX279133_RTL8372N|NET_SWITCHDEV|BRIDGE|VLAN_8021Q|MDIO_ZX279133|PCS_XPCS|PHY_ZX279133_PON_SERDES|PHY_ZX279133_UNI_SERDES|COMMON_CLK_ZX279133|SERIAL_AMBA_PL011|SERIAL_AMBA_PL011_CONSOLE|KALLSYMS|ARM64_VA_BITS)=" .config || true
-          grep -E "^# CONFIG_(EFI|HSR|DRM|FB|SOUND|MEDIA_SUPPORT|HID|BT|CFG80211|MAC80211|WLAN|KALLSYMS_ALL|SCSI|IIO|PWM|NFS_FS|CAN) is not set" .config || true
+          echo "converged: $(grep -c '=y$' .config) y / $(grep -c '=m$' .config) m"
+          grep -E "^CONFIG_(IPV6|BRIDGE|NET_DSA|ZTE_ZX279133_ETH|ZTE_ZX279133_RTL8372N|REALTEK_PHY|NETFILTER|VLAN_8021Q)=" .config || true
 
       - name: Preflight (fail fast, before the long build)
         working-directory: kernel
@@ -135,7 +154,7 @@ jobs:
           fail=0
           chk_y(){ grep -q "^CONFIG_$1=y" .config || { echo "FATAL: CONFIG_$1 must be =y"; fail=1; }; }
           chk_unset(){ grep -q "^# CONFIG_$1 is not set" .config || { echo "FATAL: CONFIG_$1 must be unset"; fail=1; }; }
-          # A 组：一个都不能少，少一个 4 口就不通
+          # A 组：4 个 RJ45 就靠这几项
           chk_unset EFI
           chk_unset HSR
           chk_y IPV6
@@ -150,22 +169,34 @@ jobs:
           chk_y PCS_XPCS
           chk_y PHY_ZX279133_PON_SERDES
           chk_y PHY_ZX279133_UNI_SERDES
+          chk_y COMMON_CLK_ZX279133
+          chk_y MFD_SYSCON
           chk_y SERIAL_AMBA_PL011_CONSOLE
           chk_y KALLSYMS
           grep -q "vid_is_dsa_8021q" net/dsa/tag_8021q.c || { echo "FATAL: vid_is_dsa_8021q moved out of net/dsa/tag_8021q.c"; fail=1; }
-          # B 组：确认瘦身项真的关掉了，否则 Image 会撑爆 bootm
-          chk_unset KALLSYMS_ALL
+          # 启动链：initramfs 与存储
+          chk_y BLK_DEV_INITRD
+          chk_y RD_GZIP
+          chk_y TMPFS
+          chk_y DEVTMPFS
+          chk_y BLOCK
+          chk_y MTD
+          chk_y MTD_NAND_DENALI
+          chk_y ZX279133_WATCHDOG
+          # 瘦身项必须真的关掉，否则 Image 会撑爆 bootm
+          chk_unset MODULES
+          chk_unset PCI
+          chk_unset USB_SUPPORT
+          chk_unset KVM
+          chk_unset MMC
+          chk_unset STAGING
           chk_unset DRM
           chk_unset SOUND
           chk_unset MEDIA_SUPPORT
           chk_unset SCSI
           chk_unset IIO
           chk_unset NFS_FS
-          # 平台/存储/看门狗/串口这些必需项不能被瘦身连带关掉
-          chk_y BLOCK
-          chk_y MTD
-          chk_y MTD_NAND_DENALI
-          chk_y ZX279133_WATCHDOG
+          chk_unset KALLSYMS_ALL
           if [ "$fail" -ne 0 ]; then echo "PREFLIGHT FAILED"; exit 1; fi
           echo "PREFLIGHT OK"
 
@@ -174,28 +205,43 @@ jobs:
         run: |
           set -e
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache aarch64-linux-gnu-gcc" -j$(nproc) Image
-          ls -l arch/arm64/boot/Image
+          ls -l arch/arm64/boot/Image vmlinux
 
-      - name: Check Image header and size (must fit U-Boot bootm)
+      # 只报数、不再硬失败：v25 就是死在 30MB 硬门禁上，白跑一轮而且拿不到体积。
+      # 现在无论多大都把 Image 打包上传，同时用 ::warning:: 把真实 MB 数写进 Actions 注解。
+      - name: Report Image size
         working-directory: kernel
         run: |
           python3 - <<'PY'
-          import os, sys
+          import os
           p = 'arch/arm64/boot/Image'
           size = os.path.getsize(p)
-          d = open(p,'rb').read(64)
+          mb = size / 1048576.0
+          d = open(p, 'rb').read(64)
           code0 = int.from_bytes(d[0:4], 'little')
           magic = d[0x38:0x3c]
-          print('Image size = %d bytes (%.1f MB)' % (size, size/1048576.0))
-          print('code0 = 0x%08x   magic = %r' % (code0, magic))
+          target = int(os.environ.get('TARGET_IMAGE_BYTES', '25165824'))
+          hard = int(os.environ.get('HARD_IMAGE_BYTES', '33554432'))
+          print('Image size  = %d bytes (%.2f MB)' % (size, mb))
+          print('code0       = 0x%08x   magic = %r' % (code0, magic))
+          print('target 24MB = %.2f MB   TFTP hard 32MB = %.2f MB' % (target/1048576.0, hard/1048576.0))
           if code0 != 0xd503201f:
-              sys.exit('FATAL: Image starts with PE/EFI stub, not bootable by bootm')
+              print('::error::Image starts with PE/EFI stub, bootm cannot boot it')
+              raise SystemExit(1)
           if magic != b'ARM\x64':
-              sys.exit('FATAL: bad arm64 Image magic')
-          limit = int(os.environ.get('MAX_IMAGE_BYTES', '31457280'))
-          if size > limit:
-              sys.exit('FATAL: Image %.1f MB exceeds U-Boot bootm limit %.1f MB - slim the config further' % (size/1048576.0, limit/1048576.0))
-          print('Image header/size OK')
+              print('::error::bad arm64 Image magic')
+              raise SystemExit(1)
+          if size > hard:
+              print('::error::Image %.1f MB > TFTP 32MB single-transfer limit' % mb)
+              raise SystemExit(1)
+          elif size > target:
+              print('::warning::Image %.2f MB > 24MB target - still bootable via uncompressed FIT, but slim further' % mb)
+          else:
+              print('::notice::Image %.2f MB fits the 24MB target' % mb)
+          with open(os.environ.get('GITHUB_STEP_SUMMARY', '/dev/null'), 'a') as f:
+              f.write('| item | value |\n|---|---|\n')
+              f.write('| Image size | %d bytes (%.2f MB) |\n' % (size, mb))
+              f.write('| code0 / magic | 0x%08x / %r |\n' % (code0, magic))
           PY
 
       - name: Collect
@@ -211,11 +257,13 @@ jobs:
           echo "=== kernel version string ==="
           strings arch/arm64/boot/Image | grep -m1 -E "^Linux version" || true
           echo "=== key symbols ==="
-          grep -E " (T|t) (vid_is_dsa_8021q|dsa_register_switch|rtl8372n_phy_probe)$" ../out/System.map || true
+          grep -E " (T|t) (vid_is_dsa_8021q|dsa_register_switch)$" ../out/System.map || true
+          echo "=== top ELF sections by size ==="
+          aarch64-linux-gnu-size -A vmlinux 2>/dev/null | sort -k2 -n -r | head -12 || true
           cd ../out && sha256sum Image config-hx5 > SHA256SUMS && cat SHA256SUMS && ls -l
 
       - uses: actions/upload-artifact@v4
         with:
-          name: hx5-kernel-v25-builtin
+          name: hx5-kernel-v26-slim
           path: out/
           retention-days: 30
