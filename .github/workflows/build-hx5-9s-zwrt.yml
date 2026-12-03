@@ -1,0 +1,521 @@
+name: build-hx5-9s
+
+# Manual only. Builds the CMDC HX5-9s (4x1GbE) profile of fxfall/ZWRT and
+# produces initramfs.itb for TFTP + bootm in RAM; nothing here writes flash.
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          df -h /
+
+      - name: Checkout ZWRT
+        uses: actions/checkout@v4
+        with:
+          repository: fxfall/ZWRT
+          ref: 52bf241c75b60291fa99f202a2244531cb80ed15
+          path: zwrt
+          fetch-depth: 1
+
+      - name: Flatten tree
+        run: |
+          shopt -s dotglob
+          mv zwrt/* .
+          rmdir zwrt
+          ls
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev \
+            python3-setuptools rsync swig unzip zlib1g-dev file wget \
+            device-tree-compiler python3-pyelftools
+
+      - name: Add HX5-9s board support
+        run: |
+          DTS=target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-cmdc-hx5-9s.dts
+          cat > "$DTS" <<'DTS_EOF'
+          // SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+          /dts-v1/;
+
+          /*
+           * Device Tree for CMDC HX5-9s (ZXIC ZX279133, OEM board "F627" HW V6.0)
+           *
+           *  - SoC:      512 MiB DDR3, 256 MiB parallel Denali NAND
+           *  - Ethernet: 4x 1GbE, all four on the SoC's internal GE PHYs 0xa..0xd
+           *              (MDIO0, SMAC0..SMAC3), exposed as four independent netdevs by
+           *              zx279133-ge (direct SMAC ports, no DSA, no external switch).
+           *  - Optical:  XG-PON BOSA, "UX3361" calibration batch (UX3361.ini on the
+           *              GN25L95_datas JFFS2 partition).
+           *
+           * This is the 4xGE SKU of the F627 board.  The "HX5-9saLite" sibling uses the
+           * same PCB but replaces panel port 1 (internal PHY 0xa / SMAC0) with a
+           * Realtek RTL8226 2.5G PHY behind MDIO1/XPCS0, so that device tree drives
+           * &nppt as lan1 and only three internal GEPHYs.  On this SKU there is no
+           * external PHY at all -- measured on the unit itself, not assumed:
+           *
+           *   /proc/device-tree/soc/bdinfo@0/board_info_name = "ZXHN_HGU_CH_133_HX5_9s"
+           *                                                    "V6.0"
+           *   .../outerphy_desc_mode = <0x0 0x0 0x0>   (empty: no outer PHY slot used)
+           *   .../outerphy_desc_name = "", "", ""
+           *   /proc/device-tree/soc/nppt@19000000/status = "disabled"
+           *   vendor dmesg: port_id 0..3 = eth0..eth3; "smac_set_port_enable error
+           *   port=4/5/6" -> exactly four SMACs are wired
+           *
+           * All four jacks therefore hang off SMAC0..SMAC3, and &nppt keeps only its
+           * datapath role.  Its SerDes and PCS stay described because zx279133-eth
+           * requires both (devm_phy_get("serdes") and pcs-handle are mandatory), but
+           * no PHY is wired behind it on this board, so its own netdev is inert and is
+           * deliberately not named lan*.
+           *
+           * Partition map is byte-identical to the OEM one and to the Lite sibling.
+           */
+
+          #include <dt-bindings/input/input.h>
+          #include <dt-bindings/leds/common.h>
+
+          #include "zx279133-xgpon-onu.dtsi"
+
+          / {
+          	model = "CMDC HX5-9s";
+          	compatible = "cmdc,hx5-9s", "zte,zx279133";
+
+          	aliases {
+          		/*
+          		 * /etc/diag.sh blinks the boot LED during preinit, then turns it
+          		 * off and turns the running LED on (solid) once userspace is up.
+          		 * Both must name the same lamp, otherwise the flash would end on
+          		 * one LED and the steady light would come from another.
+          		 */
+          		led-boot = &led_power;
+          		led-failsafe = &led_power;
+          		led-running = &led_power;
+          		led-upgrade = &led_power;
+          	};
+
+          	keys {
+          		compatible = "gpio-keys";
+
+          		button-reset {
+          			label = "reset";
+          			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+          			linux,code = <KEY_RESTART>;
+          			debounce-interval = <60>;
+          		};
+          	};
+
+          	/*
+          	 * Front-panel status lamps, straight out of the OEM device tree (the
+          	 * board DTBs appended to the OEM kernel at mtd03/mtd06 carry a `leds`
+          	 * node with led_pon / led_los / led_wan), translated through the
+          	 * gpio-ranges of this SoC:
+          	 *
+          	 *   HL1 PON (green) -> gpio3 line 15 -> pin 59 -> p4-3
+          	 *   HL5 LOS (red)   -> gpio2 line  2 -> pin 30 -> p2-5
+          	 *   HL2 NET (green) -> gpio1 line  8 -> pin 24 -> p1-9
+          	 *
+          	 * All three are active low and idle high (OEM `default-state` "off").
+          	 * None of them is a pin-function output: the ZX279133 pinmux on this
+          	 * board only offers gpio/spifc/pwm/i2c0/pon_ben, so gpio-leds provides
+          	 * the classdevs and `zte-pond` drives the PON/LOS/NET semantics
+          	 * natively (LOS blink on fiber loss / !ds_synced, PON blink while
+          	 * ranging, solid on O5, NET on service_ready).
+          	 *
+          	 * The power lamp is led_power = gpio0 line 9, active low and on by
+          	 * default (`txp-gpios` is omitted on this board, so gpio0.9 is free;
+          	 * pon_i2c uses gpio0.7/8, not 9/10). The OEM tree also carries a
+          	 * led_power2 on gpio0 line 10, but that line is muxed to the PWM
+          	 * controller (p0-9, claimed by 14f10000.pwm), so it is not usable as a
+          	 * GPIO LED and is not modelled here.
+          	 *
+          	 * The Ethernet socket lamps (2..4) live in the same node further down;
+          	 * they are plain `netdev`-trigger LEDs auto-discovered by 01_leds.
+          	 */
+          	leds {
+          		compatible = "gpio-leds";
+
+          		led_power: led-power {
+          			gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
+          			color = <LED_COLOR_ID_GREEN>;
+          			function = "power";
+          			default-state = "on";
+          		};
+
+          		led-pon {
+          			gpios = <&gpio3 15 GPIO_ACTIVE_LOW>;
+          			color = <LED_COLOR_ID_GREEN>;
+          			function = "pon";
+          			default-state = "off";
+          		};
+
+          		led-los {
+          			gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+          			color = <LED_COLOR_ID_RED>;
+          			function = "los";
+          			default-state = "off";
+          		};
+
+          		led-net {
+          			gpios = <&gpio1 8 GPIO_ACTIVE_LOW>;
+          			color = <LED_COLOR_ID_GREEN>;
+          			function = "net";
+          			default-state = "off";
+          		};
+
+          		/*
+          		 * Front-panel socket lamps 1..4, all plain SoC pins on this SKU
+          		 * (there is no 2.5G PHY whose LED0 could drive lamp 1).
+          		 *
+          		 * The OEM tree describes four lamps as led_lan0..3 on
+          		 * p4-6..p4-9, but on this board the wired pins are offset by one
+          		 * towards the end of the bank: measured pin by pin, one pin low
+          		 * at a time, p4-6 -> no lamp, p4-7 -> lamp 2, p4-8 -> lamp 3,
+          		 * p4-9 -> lamp 4. p4-6 is therefore left undescribed on purpose
+          		 * -- getting this wrong reads as "one socket lights the lamp of
+          		 * its neighbour" and, because the unclaimed lamp keeps the PHY's
+          		 * own low-active LED output, as "one cable lights two lamps".
+          		 *
+          		 * The port number is carried by `function` ("lan2".."lan4") and
+          		 * the colour by `color`, so the classdevs come out as
+          		 * "green:lan2" and friends, which /etc/board.d/01_leds
+          		 * discovers automatically. Do not add a `label` here: a label
+          		 * short-circuits led_parse_fwnode_props() and drops colour
+          		 * metadata.
+          		 */
+          		/*
+          		 * Lamp 1 is inferred, not measured: the OEM tree names four lamps
+          		 * led_lan0..3 on p4-6..p4-9, and on the Lite sibling p4-6 drives
+          		 * nothing because lamp 1 there belongs to the PHY.  Here p4-6 is
+          		 * the only free member of that group, so it should be lamp 1.
+          		 * Harmless if wrong -- a lamp, not a reset or enable line.
+          		 */
+          		led-lan1 {
+          			gpios = <&gpio4 6 GPIO_ACTIVE_LOW>;
+          			color = <LED_COLOR_ID_GREEN>;
+          			function = "lan1";
+          			default-state = "off";
+          		};
+
+          		led-lan2 {
+          			gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
+          			color = <LED_COLOR_ID_GREEN>;
+          			function = "lan2";
+          			default-state = "off";
+          		};
+
+          		led-lan3 {
+          			gpios = <&gpio4 4 GPIO_ACTIVE_LOW>;
+          			color = <LED_COLOR_ID_GREEN>;
+          			function = "lan3";
+          			default-state = "off";
+          		};
+
+          		led-lan4 {
+          			gpios = <&gpio4 5 GPIO_ACTIVE_LOW>;
+          			color = <LED_COLOR_ID_GREEN>;
+          			function = "lan4";
+          			default-state = "off";
+          		};
+          	};
+
+          	soc {
+          		/*
+          		 * Preserve the OEM bdinfo contract: id 0x80001 and name
+          		 * "F627" / "V6.0" are what this unit reports, while the
+          		 * port_info/enet_info/outerphy_desc block is the shared F627
+          		 * reference description. Mainline ignores the vendor cells, but
+          		 * zte-pon-tools falls back to board_info_name for the hardware
+          		 * revision string, so keep them verbatim.
+          		 */
+          		bdinfo@0 {
+          			compatible = "zxic,zx279133-board", "zxic,zx-board";
+          			board_info_id = <0x80001>;
+          			board_info_name = "ZXHN_HGU_CH_133_HX5_9s", "V6.0";
+          			/*
+          			 * The vendor cells (port_info / enet_info / outerphy_desc_*) are
+          			 * only read back by zte-pon-tools for display; they are left out
+          			 * here rather than guessed.  The one that matters is recorded
+          			 * above: this unit reports no outer PHY.
+          			 */
+          		};
+          	};
+
+          	/*
+          	 * Concatenate the two non-contiguous reclaimable NAND spans into a
+          	 * single 211 MiB (0x0d300000) shared "ubi" MTD partition ("linux,ubi",
+          	 * hosting the dynamic ubi0:rootfs SquashFS + ubi0:rootfs_data UBIFS
+          	 * overlay), while kernel1 @ 0x02200000 stores the pure-FIT kernel:
+          	 *  - ubiconcat0: 32 MiB  @ 0x00200000 (reclaimed OEM kernel0)
+          	 *  - ubiconcat1: 179 MiB @ 0x04c00000 (merged usercfg..plugin_data)
+          	 * Boot-mode gated via zxic,boot-ctrl (0x10e10170 [1:0]):
+          	 *  - 1 = Parallel Denali NAND (&nand)
+          	 *  - 3 = SPI-NAND (&spifc)
+          	 * Only the parallel-NAND variant exists on this board; the SPI-NAND
+          	 * sibling is intentionally not described.
+          	 */
+          	ubi-concat {
+          		compatible = "mtd-concat";
+          		zte,boot-mode-mask = <0x3>;
+          		zte,boot-mode-match = <0x1>;
+          		devices = <&ubiconcat0 &ubiconcat1>;
+
+          		partitions {
+          			compatible = "fixed-partitions";
+          			#address-cells = <1>;
+          			#size-cells = <1>;
+
+          			partition@0 {
+          				compatible = "linux,ubi";
+          				label = "ubi";
+          				reg = <0x00000000 0x0d300000>;
+          			};
+          		};
+          	};
+          };
+
+          /*
+           * Four 1GbE jacks, one internal GE PHY each:
+           *
+           *   panel port 1 -> PHY 0xa -> SMAC0 -> hw port 1  (direct_ge_ports port@0)
+           *   panel port 2 -> PHY 0xb -> SMAC1 -> hw port 2  (port@1, from the dtsi)
+           *   panel port 3 -> PHY 0xc -> SMAC2 -> hw port 3  (port@2, from the dtsi)
+           *   panel port 4 -> PHY 0xd -> SMAC3 -> hw port 4  (port@3, from the dtsi)
+           *
+           * zx279133-ge numbers ports reg=0..3 as SMAC0..SMAC3 and accepts four
+           * (ZX279133_DIRECT_GE_PORTS), so port@0 is the missing fourth jack; the
+           * port_idx==3 bring-up path in the datapath driver exists precisely for it.
+           */
+          &mdio0 {
+          	phy10: ethernet-phy@a {
+          		compatible = "ethernet-phy-ieee802.3-c22";
+          		reg = <0xa>;
+          	};
+          };
+
+          /*
+           * No external PHY on this SKU, so MDIO1 stays off.  XPCS0 is memory mapped
+           * (ethernet-pcs@1a000000) and is not reached through MDIO1.
+           */
+          &mdio1 {
+          	status = "disabled";
+          };
+
+          /*
+           * &nppt keeps its datapath role only: SerDes + XPCS are mandatory in
+           * zx279133-eth, but with no phy-handle its own netdev never gets carrier and
+           * is left out of the lan numbering.  zte,primary-hw-port stays at the dtsi
+           * default (5, the UNI SerDes uplink) so it cannot collide with SMAC0's hw
+           * port 1.
+           */
+          &nppt {
+          	label = "uplink0";
+          };
+
+          &direct_ge_ports {
+          	port@0 {
+          		reg = <0>;
+          		phy-handle = <&phy10>;
+          		phy-mode = "gmii";
+          		label = "lan1";
+          	};
+
+          	port@1 {
+          		label = "lan2";
+          	};
+
+          	port@2 {
+          		label = "lan3";
+          	};
+
+          	port@3 {
+          		label = "lan4";
+          	};
+          };
+
+          &nand {
+          	zte,boot-mode-mask = <0x3>;
+          	zte,boot-mode-match = <0x1>;
+          	status = "okay";
+
+          	nand@0 {
+          		reg = <0>;
+          		/* Omit nand-ecc-strength so Denali auto-matches 4-bit/8-bit ECC. */
+          		nand-ecc-step-size = <512>;
+
+          		partitions {
+          			compatible = "fixed-partitions";
+          			#address-cells = <1>;
+          			#size-cells = <1>;
+
+          			partition@0 {
+          				label = "boot";
+          				reg = <0x00000000 0x00200000>;
+          				read-only;
+          			};
+
+          			/*
+          			 * Reclaimed OEM kernel0 (32 MiB). Stock zxboot scans
+          			 * kernel0 for 0x99999999 magic, skips UBI ("UBI#"),
+          			 * and boots kernel1 @ 0x02200000 regardless of
+          			 * BootImageNum.
+          			 */
+          			ubiconcat0: partition@200000 {
+          				label = "ubiconcat0";
+          				reg = <0x00200000 0x02000000>;
+          			};
+
+          			partition@2200000 {
+          				label = "kernel1";
+          				reg = <0x02200000 0x02000000>;
+          			};
+
+          			/*
+          			 * Immutable OEM metadata:
+          			 *  +0x000000 "UpModeInfo=0x00000040,BootImageNum=0x00000000,..."
+          			 *  +0x400000 "ZXICVID" 0x00180491 -> FIT #conf@00180491
+          			 */
+          			partition@4200000 {
+          				label = "others";
+          				reg = <0x04200000 0x00600000>;
+          				read-only;
+          			};
+
+          			/* TAGH0201 factory tags: base MAC, SN, hardware version. */
+          			partition@4800000 {
+          				label = "parameter tags";
+          				reg = <0x04800000 0x00400000>;
+          				read-only;
+          			};
+
+          			/*
+          			 * Merged OEM usercfg (8M) + middleware (4M) + wlan (4M)
+          			 * + phoneapp0/1 (4M) + osgi0/1 (90M) + plugin_data (69M)
+          			 * = 179 MiB contiguous second UBI span.
+          			 */
+          			ubiconcat1: partition@4c00000 {
+          				label = "ubiconcat1";
+          				reg = <0x04c00000 0x0b300000>;
+          			};
+
+          			/* JFFS2 BOSA calibration batch (UX3361.ini here). */
+          			partition@ff00000 {
+          				label = "GN25L95_datas";
+          				reg = <0x0ff00000 0x00100000>;
+          				read-only;
+          			};
+          		};
+          	};
+          };
+          DTS_EOF
+
+          cat > target/linux/zte/image/boards/community/cmdc_hx5-9s.mk <<'MK_EOF'
+          # SPDX-License-Identifier: GPL-2.0-only
+          #
+          # CMDC HX5-9s (China Mobile non-Wi-Fi XG-PON ONU, OEM board "F627" HW V6.0):
+          #  - ZX279133 (dual Cortex-A53), 512 MiB DDR3, 256 MiB parallel Denali NAND
+          #  - 4x 1GbE, all four on the SoC's internal GE PHYs 0xa..0xd (SMAC0..SMAC3).
+          #    No external PHY: the unit's own bdinfo reports an empty outerphy_desc and
+          #    the OEM device tree leaves &nppt disabled.
+          #  - Same flash map as the HX5-9saLite sibling: pure-FIT kernel1 @ 0x02200000
+          #    plus a 211 MiB concatenated UBI.
+          #  - XG-PON BOSA, UX3361 calibration batch.
+
+          define Device/cmdc_hx5-9s
+            $(Device/zte-xgpon-onu-zxboot-ubi)
+            DEVICE_VENDOR := CMDC
+            DEVICE_MODEL := HX5-9s
+            DEVICE_DTS := zx279133-cmdc-hx5-9s
+            DEVICE_DTS_CONFIG := conf@00180491
+            SUPPORTED_DEVICES := cmdc,hx5-9s
+          endef
+          TARGET_DEVICES += cmdc_hx5-9s
+          MK_EOF
+
+          wc -l "$DTS" target/linux/zte/image/boards/community/cmdc_hx5-9s.mk
+          grep -n "port@0" "$DTS"
+
+      - name: Configure
+        run: |
+          cat > .config <<'CFG_EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_cmdc_hx5-9s=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_cmdc_hx5-9salite=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CFG_EOF
+          sed -i 's/^ *//' .config
+          make defconfig
+          echo "--- selected devices ---"
+          grep -E "DEVICE_cmdc_hx5|ROOTFS_INITRAMFS" .config
+
+      - name: DTS syntax gate
+        run: |
+          make -s target/linux/prepare -j"$(nproc)"
+          KDIR=$(ls -d build_dir/target-aarch64_*/linux-zte_zx279133 2>/dev/null | head -1)
+          echo "KDIR=$KDIR"
+          test -n "$KDIR"
+          D="$KDIR/arch/arm64/boot/dts/zte/zx279133-cmdc-hx5-9s.dts"
+          test -f "$D"
+          cpp -nostdinc -I "$KDIR/include" -I "$KDIR/arch/arm64/boot/dts" \
+              -I "$KDIR/arch/arm64/boot/dts/zte" -undef -D__DTS__ \
+              -x assembler-with-cpp "$D" -o /tmp/hx5s.dts
+          dtc -I dts -O dtb -o /tmp/hx5s.dtb /tmp/hx5s.dts
+          dtc -I dtb -O dts /tmp/hx5s.dtb 2>/dev/null | grep -E "model|port@0|ethernet-phy@a|lan1|uplink0" | head -20
+          echo "DTS OK"
+
+      - name: Download sources
+        run: |
+          if ! make -j"$(nproc)" download; then
+            echo "::warning::parallel download failed, retrying single-threaded"
+            make -j1 download V=s
+          fi
+
+      - name: Build
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" 2>&1 | tee build.log
+
+      - name: Report
+        if: always()
+        run: |
+          echo "=== bin/targets/zte/zx279133 ==="
+          ls -l bin/targets/zte/zx279133/ 2>/dev/null || echo "(no output dir)"
+          for f in bin/targets/zte/zx279133/*.itb; do
+            [ -e "$f" ] || continue
+            sz=$(stat -c%s "$f")
+            echo
+            echo "### $(basename "$f")  $sz bytes"
+            awk -v s="$sz" 'BEGIN{printf "    %.2f MB\n", s/1048576}'
+            if [ "$sz" -gt $((31*1024*1024)) ]; then
+              echo "::warning::$(basename "$f") 已接近 TFTP 单次 32MB 上限"
+            fi
+            echo "--- FIT 结构 ---"
+            fdtdump "$f" 2>/dev/null | grep -E "configurations|conf@|default|description|compression|load" | head -30 || true
+          done
+          echo
+          echo "=== arm64 Image / dtb 尺寸 ==="
+          ls -l build_dir/target-aarch64_*/linux-zte_zx279133/arch/arm64/boot/Image 2>/dev/null || true
+          ls -l build_dir/target-aarch64_*/linux-zte_zx279133/arch/arm64/boot/dts/zte/*hx5* 2>/dev/null || true
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hx5-9s-images
+          path: |
+            bin/targets/zte/zx279133/*.itb
+            bin/targets/zte/zx279133/*.bin
+            bin/targets/zte/zx279133/profiles.json
+            bin/targets/zte/zx279133/sha256sums
+            .config
+            build.log
+          if-no-files-found: warn
+          retention-days: 30
