@@ -447,6 +447,29 @@ jobs:
           echo "f7ff79ba126a04e5622bec3cebfa9d9d6772803e334b8959d91f5fe667df2b48  $DTS" | sha256sum -c -
           echo "3a153e97e824889b4eda07f5f466de5e4373a2132ed246725d8465b5e578c1d5  target/linux/zte/image/boards/community/cmdc_hx5-9s.mk" | sha256sum -c -
 
+      - name: Install feeds
+        run: |
+          # feeds.conf.default 里有 4 个 feed，全部 pin 到指定 commit：
+          #   packages -> immortalwrt/packages
+          #   luci     -> fxfall/luci            (target.mk 的 DEFAULT_PACKAGES 依赖它)
+          #   routing / telephony -> openwrt
+          # 不装 feeds 的话 default-settings 依赖的 luci 包根本不存在，
+          # kconfig 会静默丢掉这个符号，但 apk 装 rootfs 时按包元数据硬解析，
+          # 于是报 "luci (no such package)" 把整个 build 打断。
+          [ -e feeds.conf ] || cp feeds.conf.default feeds.conf
+          cat feeds.conf
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          echo "--- feed 包数 ---"
+          for d in package/feeds/*/; do
+            [ -d "$d" ] || continue
+            printf "%-12s %s\n" "$(basename "$d")" "$(ls -1 "$d" | wc -l)"
+          done
+          test -f package/feeds/luci/luci/Makefile || {
+            echo "::error::luci feed 没装上，后面一定还会在 package/install 炸"
+            exit 1
+          }
+
       - name: Configure
         run: |
           cat > .config <<'CFG_EOF'
@@ -460,6 +483,11 @@ jobs:
           make defconfig
           echo "--- selected devices ---"
           grep -E "DEVICE_cmdc_hx5|ROOTFS_INITRAMFS" .config
+          echo "--- 关键包 ---"
+          grep -E "^CONFIG_PACKAGE_(luci|default-settings|default-settings-chn|dnsmasq|dropbear|firewall4|kmod-zte-npu)=" .config || true
+          grep -q "^CONFIG_PACKAGE_luci=y" .config || echo "::warning::luci 没被选中，default-settings 很可能在 install 阶段再炸"
+          echo "--- 选中包总数 ---"
+          grep -c "^CONFIG_PACKAGE_.*=y" .config
 
       # ---------------------------------------------------------------- cache
       # 托管的 runner 每次都是空的，靠这两步把上一次的编译状态接过来：
@@ -576,7 +604,11 @@ jobs:
             echo "### $(basename "$f")  $sz bytes"
             awk -v s="$sz" 'BEGIN{printf "    %.2f MB\n", s/1048576}'
             if [ "$sz" -gt $((31*1024*1024)) ]; then
+              echo "::error::$(basename "$f") 超过 TFTP 单次 32MB 上限，烧不进去"
+            elif [ "$sz" -gt $((28*1024*1024)) ]; then
               echo "::warning::$(basename "$f") 已接近 TFTP 单次 32MB 上限"
+            else
+              echo "SIZE_GATE: PASS（<28MB，可以 TFTP 加载）"
             fi
             echo "--- FIT 结构 ---"
             fdtdump "$f" 2>/dev/null | grep -E "configurations|conf@|default|description|compression|load" | head -30 || true
