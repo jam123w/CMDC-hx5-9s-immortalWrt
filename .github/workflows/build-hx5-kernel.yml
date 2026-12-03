@@ -1,4 +1,4 @@
-name: Build HX5-9s kernel v20 (defconfig, EFI off, +modules)
+name: Build HX5-9s kernel v21 (defconfig + NET_DSA=y, EFI off, +modules)
 
 on:
   workflow_dispatch:
@@ -12,6 +12,8 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     timeout-minutes: 180
+    env:
+      APT_OPTS: "-o Acquire::Retries=5 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15"
     steps:
       - name: Checkout kernel source
         uses: actions/checkout@v4
@@ -21,50 +23,89 @@ jobs:
           fetch-depth: 1
           path: kernel
 
+      # apt 源会偶发抽到极慢节点（实测 83 kB/s，52MB 下了 10 分半）。
+      # 先用 2MB 采样测速选镜像；改坏了自动回滚，不会把整轮跑废。
       - name: Install cross toolchain
         run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu bc flex bison libssl-dev libncurses-dev python3 ccache
+          set -euo pipefail
+
+          probe() {
+            curl -m 6 -s -r 0-2000000 -o /dev/null -w '%{speed_download}' \
+              "$1/dists/jammy/main/binary-amd64/Packages.gz" 2>/dev/null || echo 0
+          }
+
+          for m in http://azure.archive.ubuntu.com/ubuntu \
+                   http://archive.ubuntu.com/ubuntu \
+                   http://mirrors.edge.kernel.org/ubuntu; do
+            s=$(probe "$m")
+            echo "$s $m"
+          done | sort -g -r | tee /tmp/mirrors.txt
+          best=$(head -1 /tmp/mirrors.txt | awk '{print $2}')
+          echo "chosen mirror: $best"
+
+          restored=0
+          if [ -f /etc/apt/apt-mirrors.txt ]; then
+            sudo cp /etc/apt/apt-mirrors.txt /tmp/apt-mirrors.bak
+            echo "$best" | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+            if ! sudo apt-get $APT_OPTS update -y > /tmp/apt-update.log 2>&1; then
+              echo "--- mirror rewrite failed, reverting ---"
+              sudo cp /tmp/apt-mirrors.bak /etc/apt/apt-mirrors.txt
+              restored=1
+            fi
+          fi
+
+          if [ "$restored" = "1" ] || [ ! -f /etc/apt/apt-mirrors.txt ]; then
+            sudo apt-get $APT_OPTS update -y
+          fi
+
+          sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu bc flex bison libssl-dev libncurses-dev python3 make
+          aarch64-linux-gnu-gcc --version | head -1
 
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1
+        continue-on-error: true
         with:
-          key: hx5-v20
+          key: hx5-v21
           max-size: 2G
 
-      # 内核配置与 cnjn 基线完全一致，只关 EFI（否则 Image 带 PE 头，bootm 跳进 DOS stub 静默死）。
-      # 其余一律不碰：REALTEK_PHY / ZX279133_ETH / PL011 本来就是 =y，DSA 与 switch 是 =m。
-      - name: Config (defconfig, EFI off only)
+      # 配置只做两件必须的事：
+      #   1) 关 EFI —— 否则 Image 带 PE 头，U-Boot bootm 跳进 DOS stub 静默死机（v16 已实证）
+      #   2) NET_DSA=y —— zx279133-idm.o 是内置的，它引用 dsa_core 的 vid_is_dsa_8021q，
+      #      内置代码不能引用模块符号，NET_DSA=m 时 vmlinux 链接必断（v20 已实证）
+      # 其余一律不动。switch 驱动与 tag 保持 =m，随 artifact 交付，initramfs 里 insmod。
+      - name: Config (defconfig + NET_DSA=y + EFI off)
         working-directory: kernel
         run: |
           set -e
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
           ./scripts/config --disable EFI
           ./scripts/config --disable EFI_STUB || true
+          ./scripts/config --enable NET_DSA
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
-          echo "=== port-related options (recorded, not forced) ==="
-          grep -E "^CONFIG_(REALTEK_PHY|ZTE_ZX279133_ETH|ZTE_ZX279133_RTL8372N|NET_DSA|NET_DSA_TAG_ZX279133_RTL8372N|MDIO_ZX279133|PCS_XPCS|PHY_ZX279133_PON_SERDES|PHY_ZX279133_UNI_SERDES|COMMON_CLK_ZX279133)=" .config || true
+          echo "=== effective options ==="
+          grep -E "^CONFIG_(REALTEK_PHY|ZTE_ZX279133_ETH|ZTE_ZX279133_RTL8372N|NET_DSA|NET_DSA_TAG_ZX279133_RTL8372N|NET_SWITCHDEV|MDIO_ZX279133|PCS_XPCS|PHY_ZX279133_PON_SERDES|PHY_ZX279133_UNI_SERDES|COMMON_CLK_ZX279133|SERIAL_AMBA_PL011_CONSOLE)=" .config || true
           echo "=== disabled entries ==="
-          for s in EFI EFI_STUB ZTE_ZX279133_RTL8372N NET_DSA_TAG_ZX279133_RTL8372N NET_DSA; do
+          for s in EFI EFI_STUB NET_DSA ZTE_ZX279133_RTL8372N NET_DSA_TAG_ZX279133_RTL8372N; do
             grep -E "^# CONFIG_${s} is not set" .config || true
           done
 
-      # 秒级失败：配置不合预期就别浪费后面十分钟。
-      - name: Preflight (fail fast)
+      - name: Preflight (fail fast, before the 10 min build)
         working-directory: kernel
         run: |
           fail=0
-          chk_y(){ grep -q "^CONFIG_$1=y" .config || { echo "FATAL: CONFIG_$1 is not =y"; fail=1; }; }
+          chk_y(){ grep -q "^CONFIG_$1=y" .config || { echo "FATAL: CONFIG_$1 must be =y"; fail=1; }; }
           chk_ym(){ grep -qE "^CONFIG_$1=(y|m)" .config || { echo "FATAL: CONFIG_$1 missing"; fail=1; }; }
           grep -q "^# CONFIG_EFI is not set" .config || { echo "FATAL: EFI still on -> PE stub -> bootm dies"; fail=1; }
+          chk_y NET_DSA
           chk_y SERIAL_AMBA_PL011_CONSOLE
           chk_y REALTEK_PHY
           chk_y ZTE_ZX279133_ETH
           chk_y PHY_ZX279133_UNI_SERDES
           chk_y PCS_XPCS
           chk_ym ZTE_ZX279133_RTL8372N
-          chk_ym NET_DSA
           chk_ym NET_DSA_TAG_ZX279133_RTL8372N
+          grep -q "vid_is_dsa_8021q" net/dsa/dsa.c || { echo "FATAL: vid_is_dsa_8021q moved out of net/dsa/dsa.c"; fail=1; }
           if [ "$fail" -ne 0 ]; then echo "PREFLIGHT FAILED"; exit 1; fi
           echo "PREFLIGHT OK"
 
@@ -75,15 +116,12 @@ jobs:
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache aarch64-linux-gnu-gcc" -j$(nproc) Image
           ls -l arch/arm64/boot/Image
 
-      # -k：无关模块编不过不影响主线；最后只硬性检查我们真正需要的三个。
-      - name: Build modules (keep going)
+      - name: Build modules (keep going; only the needed ones are required)
         working-directory: kernel
         run: |
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache aarch64-linux-gnu-gcc" -k -j$(nproc) modules || true
           echo "=== needed modules found ==="
-          for n in dsa_core.ko tag_zx279133_rtl8372n.ko zx279133_rtl8372n.ko; do
-            find . -name "$n" -print || true
-          done
+          for n in tag_zx279133_rtl8372n.ko zx279133_rtl8372n.ko; do find . -name "$n" -print || true; done
 
       - name: Check Image header (must be plain arm64 boot Image)
         working-directory: kernel
@@ -111,22 +149,21 @@ jobs:
           cp .config ../out/config-hx5
           cp System.map ../out/System.map 2>/dev/null || true
           cp modules.builtin ../out/modules.builtin.txt 2>/dev/null || true
-          cp modules.order ../out/modules.order.txt 2>/dev/null || true
           find . -name '*.ko' -print0 | xargs -0 -r -I{} cp {} ../out/koa/ || true
           echo "=== .ko in bundle ($(ls ../out/koa | wc -l)) ==="
           ls -l ../out/koa | head -60
-          for f in dsa_core.ko tag_zx279133_rtl8372n.ko zx279133_rtl8372n.ko; do
+          for f in tag_zx279133_rtl8372n.ko zx279133_rtl8372n.ko; do
             if [ ! -f "../out/koa/$f" ]; then echo "FATAL: missing module $f"; exit 1; fi
           done
           echo "=== kernel version string ==="
           strings arch/arm64/boot/Image | grep -m1 -E "^Linux version" || true
-          echo "=== vermagic of the switch module ==="
+          echo "=== vermagic of switch module ==="
           strings ../out/koa/zx279133_rtl8372n.ko | grep -m1 -E "^6\.[0-9]+\.[0-9]+" || true
           tar -czf ../out/modules.tar.gz -C ../out koa
           cd ../out && sha256sum Image modules.tar.gz config-hx5 > SHA256SUMS && cat SHA256SUMS && ls -l
 
       - uses: actions/upload-artifact@v4
         with:
-          name: hx5-kernel-v20
+          name: hx5-kernel-v21
           path: out/
           retention-days: 30
