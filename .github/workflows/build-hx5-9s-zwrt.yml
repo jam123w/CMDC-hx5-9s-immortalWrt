@@ -195,26 +195,6 @@ jobs:
           		};
 
           		/*
-          		 * Front-panel socket lamps 1..4, all plain SoC pins on this SKU
-          		 * (there is no 2.5G PHY whose LED0 could drive lamp 1).
-          		 *
-          		 * The OEM tree describes four lamps as led_lan0..3 on
-          		 * p4-6..p4-9, but on this board the wired pins are offset by one
-          		 * towards the end of the bank: measured pin by pin, one pin low
-          		 * at a time, p4-6 -> no lamp, p4-7 -> lamp 2, p4-8 -> lamp 3,
-          		 * p4-9 -> lamp 4. p4-6 is therefore left undescribed on purpose
-          		 * -- getting this wrong reads as "one socket lights the lamp of
-          		 * its neighbour" and, because the unclaimed lamp keeps the PHY's
-          		 * own low-active LED output, as "one cable lights two lamps".
-          		 *
-          		 * The port number is carried by `function` ("lan2".."lan4") and
-          		 * the colour by `color`, so the classdevs come out as
-          		 * "green:lan2" and friends, which /etc/board.d/01_leds
-          		 * discovers automatically. Do not add a `label` here: a label
-          		 * short-circuits led_parse_fwnode_props() and drops colour
-          		 * metadata.
-          		 */
-          		/*
           		 * Lamp 1 = p4-6 = &gpio4 line index 2 (global GPIO 578) -- measured.
           		 *
           		 * An earlier revision guessed bank-local index 6 for lamp 1 -- a line that
@@ -230,7 +210,7 @@ jobs:
           		 *   green:lan2 / lan3 / lan4 brightness = 1     ->  lamps 2..4 light up
           		 * so the wiring is active-low, matching GPIO_ACTIVE_LOW below.
           		 */
-          		led-lan1: led-lan1 {
+          		led-lan1 {
           			gpios = <&gpio4 2 GPIO_ACTIVE_LOW>;
           			color = <LED_COLOR_ID_GREEN>;
           			function = "lan1";
@@ -447,6 +427,17 @@ jobs:
           		};
           	};
           };
+          /*
+           * USB: the F627 board's single USB-A socket hangs off the 15008000
+           * xHCI (usb2). The shared xgpon-onu dtsi only enables 15010000
+           * (usb3), which drives nothing on this board, so without the overlay
+           * below the socket never probes and looks dead. The OEM tree brings
+           * up both controllers, and it has no VBUS regulator and no USB PHY
+           * node -- same driver, same three clocks. Same finding as aLite.
+           */
+          &usb2 {
+          	status = "okay";
+          };
           DTS_EOF
           # ---- LED gate -------------------------------------------------------
           # leds-gpio 是"一个平台设备统管全部灯"的实现：只要有一个 gpios 引用的
@@ -501,8 +492,18 @@ jobs:
           # 这两个哈希在本机用真实 dt-bindings 编过 dtb 的文件上算出来的，
           # 用来在 10 秒内抓出 heredoc/YAML 把 tab 或行尾吃掉的问题。
           # 有意修改 DTS 后必须同步更新下面这一行哈希，否则本步会直接 FAILED。
-          echo "91f92e04375466b48b6a2cd0c9a9f555e6f9028008f62e14ad69964f4775286f  $DTS" | sha256sum -c -
+          echo "7c8abc2f6268898715b0c0c250877b13022ef0ebf69202d39a0cbee9848c42fa  $DTS" | sha256sum -c -
           echo "3a153e97e824889b4eda07f5f466de5e4373a2132ed246725d8465b5e578c1d5  target/linux/zte/image/boards/community/cmdc_hx5-9s.mk" | sha256sum -c -
+          # dtc 的 LABEL 规则是 [A-Za-z_][A-Za-z0-9_]* —— 带连字符的 label 会让 dtb 编译
+          # 直接 "syntax error"，而且报的是行号，上一版就是卡在这里白跑一轮。
+          # 提前用纯文本查一遍，不用等内核树就绪。
+          BADLABEL=$(grep -nE '^[[:space:]]*[A-Za-z0-9_]+-[A-Za-z0-9_-]*[[:space:]]*:' "$DTS" || true)
+          if [ -n "$BADLABEL" ]; then
+            echo "::error::下面这些是带连字符的 DT label，dtc 不认（只能字母数字下划线）"
+            echo "$BADLABEL"
+            exit 1
+          fi
+          echo "LABEL_GATE: PASS"
 
           # ==== 关键：image/Makefile 并不 include boards/community/ ====
           # pon-onus.mk 顶部注释写着 "auto-included by image/Makefile with zero
@@ -635,6 +636,10 @@ jobs:
           CONFIG_TARGET_ROOTFS_INITRAMFS=y
           CONFIG_PACKAGE_luci-lua-runtime=y
           CONFIG_PACKAGE_luci-theme-7dollar=y
+          # USB 口要能直接挂 U 盘：usb-storage 本身是内核内建，但 vfat/exfat 与 UAS 是模块
+          CONFIG_PACKAGE_kmod-fs-vfat=y
+          CONFIG_PACKAGE_kmod-fs-exfat=y
+          CONFIG_PACKAGE_kmod-usb-storage-uas=y
           CFG_EOF
           sed -i 's/^ *//' .config
           make defconfig
@@ -731,7 +736,8 @@ jobs:
           fi
           cpp -nostdinc -I "$KDIR/include" -I "$KDIR/arch/arm64/boot/dts"               -I "$KDIR/arch/arm64/boot/dts/zte" -undef -D__DTS__               -x assembler-with-cpp "$D" -o /tmp/hx5s.dts
           if command -v dtc >/dev/null 2>&1; then
-            dtc -I dts -O dtb -o /tmp/hx5s.dtb /tmp/hx5s.dts
+            dtc -I dts -O dtb -o /tmp/hx5s.dtb /tmp/hx5s.dts \
+              || { echo "::error::dtc 解析 DTS 失败（上面那一行就是出错位置），别再往下编"; exit 1; }
             dtc -I dtb -O dts /tmp/hx5s.dtb 2>/dev/null               | grep -E "model|port@0|ethernet-phy@a|lan1|uplink0" | head -20
           else
             echo "::warning::没有 dtc，只做了 cpp 预检"
@@ -886,3 +892,4 @@ jobs:
             build.log
           if-no-files-found: warn
           retention-days: 30
+#（注：内容由AI生成）
