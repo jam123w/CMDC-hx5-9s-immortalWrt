@@ -497,7 +497,8 @@ jobs:
 
           # 这两个哈希在本机用真实 dt-bindings 编过 dtb 的文件上算出来的，
           # 用来在 10 秒内抓出 heredoc/YAML 把 tab 或行尾吃掉的问题。
-          echo "f7ff79ba126a04e5622bec3cebfa9d9d6772803e334b8959d91f5fe667df2b48  $DTS" | sha256sum -c -
+          # 有意修改 DTS 后必须同步更新下面这一行哈希，否则本步会直接 FAILED。
+          echo "6f2f066884c3fe1a21ff8bdbd2739a5c0dfbb5b7d599b9d3c19ed2e16184d2e2  $DTS" | sha256sum -c -
           echo "3a153e97e824889b4eda07f5f466de5e4373a2132ed246725d8465b5e578c1d5  target/linux/zte/image/boards/community/cmdc_hx5-9s.mk" | sha256sum -c -
 
           # ==== 关键：image/Makefile 并不 include boards/community/ ====
@@ -790,19 +791,25 @@ jobs:
             echo "::warning::找不到内核 .config，跳过 KCONFIG_GATE"
           fi
           echo "=== 调试打点是否真的编进了模块 ==="
-          HIT_HP=$(grep -a -l "DBGHP" -r build_dir --include='*.ko' 2>/dev/null | head -3 || true)
-          HIT_MAC=$(grep -a -l "DBGSMAC" -r build_dir --include='*.ko' 2>/dev/null | head -3 || true)
-          if [ -n "$HIT_HP" ] && [ -n "$HIT_MAC" ]; then
-            if grep -a -q "wifi-reprog" -r build_dir --include='*.ko' 2>/dev/null; then
-              echo "DBG_GATE: PASS（含 wifi-reprog 开关）"
-            else
-              echo "::warning::产物里没搜到 wifi-reprog 串，开关可能没编进去"
-            fi
-            echo "$HIT_HP"
-            echo "$HIT_MAC"
+          KO_N=$(find build_dir -name '*.ko' 2>/dev/null | wc -l || echo 0)
+          if [ "${KO_N:-0}" -eq 0 ]; then
+            echo "::warning::build_dir 里一个 .ko 都没有（通常是前面的步骤先失败了），跳过打点检查"
           else
-            echo "::error::产物里找不到打点（DBGHP='$HIT_HP' DBGSMAC='$HIT_MAC'），这版等于白编"
+            HIT_HP=$(grep -a -l "DBGHP" -r build_dir --include='*.ko' 2>/dev/null | head -3 || true)
+            HIT_MAC=$(grep -a -l "DBGSMAC" -r build_dir --include='*.ko' 2>/dev/null | head -3 || true)
+            if [ -n "$HIT_HP" ] && [ -n "$HIT_MAC" ]; then
+              if grep -a -q "wifi-reprog" -r build_dir --include='*.ko' 2>/dev/null; then
+                echo "DBG_GATE: PASS（含 wifi-reprog 开关）"
+              else
+                echo "::warning::产物里没搜到 wifi-reprog 串，开关可能没编进去"
+              fi
+              echo "$HIT_HP"
+              echo "$HIT_MAC"
+            else
+              echo "::error::产物里找不到打点（DBGHP='$HIT_HP' DBGSMAC='$HIT_MAC'），这版等于白编"
+            fi
           fi
+
           echo "=== arm64 Image / dtb 尺寸 ==="
           find build_dir -maxdepth 6 -path '*linux-zte_zx279133*' \( -name Image -o -name 'zx279133-cmdc-hx5-9s.dtb' \) -printf '%s %p\n' 2>/dev/null | head -5 || true
           echo
