@@ -15,6 +15,16 @@
 # 本文件 = 2026-12-04 实机验证通过的那一版，构建步骤与产物逐位一致，
 # 仅在文件头补了这段说明，未改动任何构建逻辑。
 #
+# 本修订（LED 默认配置）：新增 "Add LED defaults (uci-defaults)" 一步，把 4 条
+# 端口灯配置（green:lan1..4）写进 /etc/uci-defaults/05-leds-hx5。
+# 面板上的「上网」green:net、「注册」green:pon、「光信号」red:los 故意不写：
+# 它们由 /usr/sbin/zte-pond 按 PON 真实状态驱动，一旦在 UCI 里出现同名 sysfs，
+# 守护进程会打印 "[led] xxx is UCI-configured, yielded" 并放弃接管。
+# 起因：/bin/config_generate 第 8 行 network+system 都存在就 exit 0，于是"保留
+# 配置"刷机时 /etc/board.d/01_leds 根本不执行，/etc/config/system 里一条
+# config led 都没有 —— 实测四个口灯全灭（灯本身是好的，只是没配置）。
+# 这一步是纯增量，不动 DTS / .config / 其它步骤。
+#
 # 三道门必须全部 PASS 才允许刷机，任一 ::error:: 出现就不要刷：
 #   PROFILE_GATE  选中 cmdc_hx5-9s，且不能是 cmdc_hx5-9salite
 #   BOARD_GATE    镜像内 DTB compatible 必须是 cmdc,hx5-9s
@@ -528,6 +538,71 @@ jobs:
             exit 1
           }
 
+      # ------------------------------------------ LED 默认配置
+      # /bin/config_generate 第 8 行：
+      #     [ -s /etc/config/network -a -s /etc/config/system ] && exit 0
+      # 保留配置刷机时这两份配置都在，脚本立刻退出，/etc/board.d/01_leds 一次都不跑，
+      # 结果 /etc/config/system 里没有任何 config led —— 实测四个口灯全灭（灯是好的）。
+      # 这里把 4 条端口灯配置写进 /etc/uci-defaults，首启自动落地，且按 sysfs 幂等：
+      #   lan1..4    netdev / link tx rx
+      # 注意：面板上的「上网」green:net、「注册」green:pon、「光信号」red:los 不写 UCI！
+      # 这三个灯由 /usr/sbin/zte-pond（zte-core）按 PON 真实状态驱动，日志里明确打印
+      #   "[led] green:pon is UCI-configured, yielded"
+      # 一旦在 /etc/config/system 里出现同名 sysfs 的 config led，守护进程就主动让位，
+      # 灯不再反映光路状态（实测踩过：配了之后 zte-pond 直接放弃接管）。
+      # 位置放在 Configure 之前即可：package/base-files/files 是 rootfs 骨架，
+      # 会在 package/install 阶段整体拷进镜像。
+      - name: Add LED defaults (uci-defaults)
+        run: |
+          set -euo pipefail
+          D=package/base-files/files/etc/uci-defaults
+          mkdir -p "$D"
+          cat > "$D/05-leds-hx5" <<'LED_EOF'
+          #!/bin/sh
+          # HX5-9s（ZX279133）LED 默认配置。
+          # 保留配置刷机时 config_generate 会早退，board.d/01_leds 不执行，
+          # 于是 /etc/config/system 里一条 config led 都没有，四个口灯全灭。
+          # 这里按 sysfs 幂等补齐，成功即自删（由 /etc/init.d/boot 执行）。
+          # uci 在配置文件不存在时直接 rc=1（Entry not found），先建空文件兜底。
+          [ -f /etc/config/system ] || touch /etc/config/system
+          have_led() { uci -q show system 2>/dev/null | grep -q "sysfs='$1'"; }
+
+          add_netdev() {
+              local name="$1" sysfs="$2" dev="$3" modes="$4" m
+              have_led "$sysfs" && return 0
+              uci -q add system led >/dev/null || return 0
+              uci -q set system.@led[-1].name="$name"
+              uci -q set system.@led[-1].sysfs="$sysfs"
+              uci -q set system.@led[-1].trigger='netdev'
+              uci -q set system.@led[-1].dev="$dev"
+              for m in $modes; do uci -q add_list system.@led[-1].mode="$m"; done
+          }
+
+          # 只补端口灯。green:net / green:pon / red:los 归 zte-pond 管，
+          # 写了 UCI 会让它 yielded（放弃接管），反而失去真实状态显示。
+          add_netdev LAN1 green:lan1 lan1 "link tx rx"
+          add_netdev LAN2 green:lan2 lan2 "link tx rx"
+          add_netdev LAN3 green:lan3 lan3 "link tx rx"
+          add_netdev LAN4 green:lan4 lan4 "link tx rx"
+
+          uci -q commit system
+          [ -x /etc/init.d/led ] && /etc/init.d/led restart >/dev/null 2>&1
+          exit 0
+          LED_EOF
+          chmod 0755 "$D/05-leds-hx5"
+
+          # 自检：文件落在 base-files 骨架里，4 个端口灯齐全，且没有抢 zte-pond 的灯
+          test -x "$D/05-leds-hx5"
+          for k in 'LAN1 green:lan1' 'LAN2 green:lan2' 'LAN3 green:lan3' 'LAN4 green:lan4'; do
+            grep -q "add_netdev $k" "$D/05-leds-hx5" || { echo "::error::05-leds-hx5 缺: $k"; exit 1; }
+          done
+          if grep -qE "green:net|green:pon|red:los" "$D/05-leds-hx5"; then
+            echo "::error::05-leds-hx5 里出现了 green:net/green:pon/red:los —— 会把 zte-pond 顶掉"
+            exit 1
+          fi
+          sh -n "$D/05-leds-hx5" && echo "SYNTAX OK"
+          echo "LED_DEFAULTS: $D/05-leds-hx5 已就绪（$(wc -l < "$D/05-leds-hx5") 行）"
+
       # ------------------------------------------ kernel config（观测 + 保命）
       # 1) 关掉 CONFIG_CMDLINE_FORCE：它原本把 U-Boot 传的 bootargs 整条丢弃。
       # 2) PANIC_TIMEOUT 1 -> 30：panic 后先把栈打满串口再重启。
@@ -831,6 +906,9 @@ jobs:
             test -x "$RT/etc/uci-defaults/99_luci-theme-7dollar" \
               && echo "THEME_GATE: PASS（uci-defaults 首次开机自动切 7Dollar）" \
               || echo "::warning::rootfs 里没有 99_luci-theme-7dollar，新刷的机器不会自动切主题"
+            test -x "$RT/etc/uci-defaults/05-leds-hx5" \
+              && echo "LEDCFG_GATE: PASS（首启自动补齐 green:lan1..4 四个端口灯）" \
+              || echo "::warning::rootfs 里没有 05-leds-hx5，保留配置刷机后仍然一条灯配置都没有"
           else
             echo "::warning::找不到 rootfs 目录，跳过 THEME_GATE"
           fi
