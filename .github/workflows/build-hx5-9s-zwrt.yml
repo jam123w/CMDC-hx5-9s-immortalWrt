@@ -215,24 +215,27 @@ jobs:
           		 * metadata.
           		 */
           		/*
-          		 * Lamp 1 is deliberately not described here.
+          		 * Lamp 1 = p4-6 = &gpio4 line index 2 (global GPIO 578) -- measured.
           		 *
-          		 * The OEM tree names four lamps led_lan0..3 on p4-6..p4-9, and an earlier
-          		 * revision of this file guessed p4-6 for lamp 1.  That guess is out of
-          		 * range: &gpio4 (10d10100.gpio) exposes only six lines, 0..5, so the GPIO
-          		 * lookup for pin 6 fails and gpio-leds refuses to bind *any* of the lamps.
-          		 * Measured on this unit, 2026-12-04:
+          		 * An earlier revision guessed bank-local index 6 for lamp 1 -- a line that
+          		 * does not exist on a six-line bank.  That single bad entry
+          		 * made leds-gpio fail to get any GPIO and deferred the whole node, so the
+          		 * power/pon/los/net lamps went dark as well.
           		 *
-          		 *   /sys/class/leds                -> empty
-          		 *   dmesg                          -> platform leds: deferred probe
-          		 *                                     pending: leds-gpio: Failed to get
-          		 *                                     GPIO '/leds/led-lan1'
+          		 * The OEM tree names four lamps led_lan0..3 on p4-6..p4-9 and that mapping
+          		 * holds: the four socket lamps are gpio4 line indices 2, 3, 4, 5.
           		 *
-          		 * A single bad entry silenced every GPIO lamp (power, los, pon, net), while
-          		 * the four socket lamps kept working -- they are wired to the PHY/switch,
-          		 * not to the SoC.  Do not reintroduce this node without a measured pin that
-          		 * actually exists on gpio4.
+          		 * Measured on this unit (2026-12-04), one lamp at a time:
+          		 *   export 578 (p4-6), direction out, value 0  ->  lamp 1 lights up
+          		 *   green:lan2 / lan3 / lan4 brightness = 1     ->  lamps 2..4 light up
+          		 * so the wiring is active-low, matching GPIO_ACTIVE_LOW below.
           		 */
+          		led-lan1: led-lan1 {
+          			gpios = <&gpio4 2 GPIO_ACTIVE_LOW>;
+          			color = <LED_COLOR_ID_GREEN>;
+          			function = "lan1";
+          			default-state = "off";
+          		};
 
           		led-lan2 {
           			gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
@@ -498,7 +501,7 @@ jobs:
           # 这两个哈希在本机用真实 dt-bindings 编过 dtb 的文件上算出来的，
           # 用来在 10 秒内抓出 heredoc/YAML 把 tab 或行尾吃掉的问题。
           # 有意修改 DTS 后必须同步更新下面这一行哈希，否则本步会直接 FAILED。
-          echo "6f2f066884c3fe1a21ff8bdbd2739a5c0dfbb5b7d599b9d3c19ed2e16184d2e2  $DTS" | sha256sum -c -
+          echo "91f92e04375466b48b6a2cd0c9a9f555e6f9028008f62e14ad69964f4775286f  $DTS" | sha256sum -c -
           echo "3a153e97e824889b4eda07f5f466de5e4373a2132ed246725d8465b5e578c1d5  target/linux/zte/image/boards/community/cmdc_hx5-9s.mk" | sha256sum -c -
 
           # ==== 关键：image/Makefile 并不 include boards/community/ ====
@@ -601,6 +604,8 @@ jobs:
           CONFIG_TARGET_MULTI_PROFILE=y
           CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_cmdc_hx5-9s=y
           CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_PACKAGE_luci-lua-runtime=y
+          CONFIG_PACKAGE_luci-theme-7dollar=y
           CFG_EOF
           sed -i 's/^ *//' .config
           make defconfig
@@ -633,6 +638,8 @@ jobs:
           echo "--- 关键包 ---"
           grep -E "^CONFIG_PACKAGE_(luci|default-settings|default-settings-chn|dnsmasq|dropbear|firewall4|kmod-zte-npu)=" .config || true
           grep -q "^CONFIG_PACKAGE_luci=y" .config || echo "::warning::luci 没被选中，default-settings 很可能在 install 阶段再炸"
+          grep -q "^CONFIG_PACKAGE_luci-lua-runtime=y" .config || echo "::warning::luci-lua-runtime 没进镜像，7Dollar 这类 Lua 模板主题会报 Unable to load Lua runtime"
+          grep -q "^CONFIG_PACKAGE_luci-theme-7dollar=y" .config || echo "::warning::luci-theme-7dollar 不在 feed 里，7Dollar 需刷完后手动装 apk"
           echo "--- 选中包总数 ---"
           grep -c "^CONFIG_PACKAGE_.*=y" .config
 
