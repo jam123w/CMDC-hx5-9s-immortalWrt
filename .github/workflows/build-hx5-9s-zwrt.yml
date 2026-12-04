@@ -1,3 +1,27 @@
+# =============================================================================
+# HX5-9s 固件构建 workflow —— 手动触发，只产出镜像，不写 flash
+#
+# 目标机型 : CMDC HX5-9s（中国移动，板号 F627 V6.0）
+#            ZXIC ZX279133 + XG-PON，无 WiFi
+#            512MB DDR3 / 256MB Denali NAND（Toshiba TC58BVG1S3HTA00, SLC）
+#            面板 4×RJ45 全千兆，无 2.5G 口
+# 上游     : fxfall/ZWRT @ 52bf241c75b60291fa99f202a2244531cb80ed15
+# 运行环境 : ubuntu-24.04（22.04 的托管 runner 会长时间排队等待）
+# 产物     : artifact hx5-9s-images
+#            - *-initramfs.itb        串口 TFTP + bootm 在 RAM 里跑
+#            - *-sysupgrade 包        网页/命令行升级落盘用
+#            - .config / build.log     自检与排错
+#
+# 本文件 = 2026-12-04 实机验证通过的那一版，构建步骤与产物逐位一致，
+# 仅在文件头补了这段说明，未改动任何构建逻辑。
+#
+# 三道门必须全部 PASS 才允许刷机，任一 ::error:: 出现就不要刷：
+#   PROFILE_GATE  选中 cmdc_hx5-9s，且不能是 cmdc_hx5-9salite
+#   BOARD_GATE    镜像内 DTB compatible 必须是 cmdc,hx5-9s
+#   SIZE_GATE     镜像 < 28MB（U-Boot tftpboot 单次上限 32MB）
+#
+# 刷写步骤、分区现状、回滚方法、PON 状态见仓库根目录 README.md。
+# =============================================================================
 name: build-hx5-9s
 
 # Manual only. Builds the CMDC HX5-9s (4x1GbE) profile of fxfall/ZWRT and
