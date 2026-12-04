@@ -596,6 +596,35 @@ jobs:
             exit 1
           }
 
+      - name: Vendor 7Dollar theme
+        run: |
+          set -euo pipefail
+          # 7Dollar 不在任何 feed 里：ZWRT 的 feeds.conf 只有 packages/luci/routing/telephony，
+          # fxfall/luci 的 themes/ 只有 argon/bootstrap/footstrap/material/openwrt/openwrt-2020，
+          # 镜像站也没有这个包 —— 只能把源码放进 package/ 参与编译。
+          # 位置很关键：必须在 make defconfig 之前，否则 CONFIG_PACKAGE_luci-theme-7dollar
+          # 会因为 tmp/.packageinfo 里没有这个包而被静默丢掉（上一版就是这么白编的）。
+          rm -rf package/luci-theme-7dollar
+          git clone --depth 1 --single-branch -b main \
+            https://github.com/itsmaiGe/luci-theme-7dollar.git package/luci-theme-7dollar
+
+          M=package/luci-theme-7dollar/Makefile
+          grep -q 'PKG_NAME:=luci-theme-7dollar' "$M"
+          grep -q 'LUCI_MINIFY_CSS:=0' "$M" || { echo "::error::Makefile 缺 LUCI_MINIFY_CSS:=0，CSS 会被 csstidy 压坏（@container 丢失，首页掉成一列）"; exit 1; }
+          test -s package/luci-theme-7dollar/ucode/template/themes/7dollar/header.ut || { echo "::error::源码里没有 header.ut，装出来还是 fallback 主题"; exit 1; }
+          test -s package/luci-theme-7dollar/htdocs/luci-static/7dollar/cascade.css || { echo "::error::源码里没有 cascade.css"; exit 1; }
+
+          # 主题自带 30_luci-theme-7dollar，会和 ZWRT 自带的 30_luci-theme-design 撞号：
+          # 同序号按字节序 '7' < 'd'，7dollar 先跑、design 后跑，最后落地还是 Design。
+          # 提到 99_ 让它排在 design 和 99-default-settings 之后，第一次开机一定落到 7Dollar。
+          U=package/luci-theme-7dollar/root/etc/uci-defaults
+          if [ -f "$U/30_luci-theme-7dollar" ]; then
+            mv "$U/30_luci-theme-7dollar" "$U/99_luci-theme-7dollar"
+          fi
+          ls "$U"
+
+          echo "THEME_SRC: $(git -C package/luci-theme-7dollar rev-parse --short HEAD) $(grep -m1 'PKG_VERSION' "$M")"
+
       - name: Configure
         run: |
           cat > .config <<'CFG_EOF'
@@ -639,7 +668,10 @@ jobs:
           grep -E "^CONFIG_PACKAGE_(luci|default-settings|default-settings-chn|dnsmasq|dropbear|firewall4|kmod-zte-npu)=" .config || true
           grep -q "^CONFIG_PACKAGE_luci=y" .config || echo "::warning::luci 没被选中，default-settings 很可能在 install 阶段再炸"
           grep -q "^CONFIG_PACKAGE_luci-lua-runtime=y" .config || echo "::warning::luci-lua-runtime 没进镜像，7Dollar 这类 Lua 模板主题会报 Unable to load Lua runtime"
-          grep -q "^CONFIG_PACKAGE_luci-theme-7dollar=y" .config || echo "::warning::luci-theme-7dollar 不在 feed 里，7Dollar 需刷完后手动装 apk"
+          if ! grep -q "^CONFIG_PACKAGE_luci-theme-7dollar=y" .config; then
+            echo "::error::luci-theme-7dollar 没进 .config —— package/ 里的源码没被 defconfig 识别，编出来还是没有主题"
+            exit 1
+          fi
           echo "--- 选中包总数 ---"
           grep -c "^CONFIG_PACKAGE_.*=y" .config
 
@@ -780,6 +812,22 @@ jobs:
             fi
           done
           echo
+          echo
+          echo "=== 7Dollar 主题是否真的进了 rootfs ==="
+          RT=$(ls -d build_dir/target-*/root-*/ 2>/dev/null | head -1 || true)
+          if [ -n "${RT:-}" ]; then
+            test -s "$RT/www/luci-static/7dollar/cascade.css" \
+              && echo "cascade.css: OK" \
+              || echo "::error::rootfs 里没有 /www/luci-static/7dollar/cascade.css"
+            test -s "$RT/usr/share/ucode/luci/template/themes/7dollar/header.ut" \
+              && echo "header.ut: OK" \
+              || echo "::error::rootfs 里没有 header.ut —— LuCI 会退回 Lua 模板并报 Unable to load Lua runtime"
+            test -x "$RT/etc/uci-defaults/99_luci-theme-7dollar" \
+              && echo "THEME_GATE: PASS（uci-defaults 首次开机自动切 7Dollar）" \
+              || echo "::warning::rootfs 里没有 99_luci-theme-7dollar，新刷的机器不会自动切主题"
+          else
+            echo "::warning::找不到 rootfs 目录，跳过 THEME_GATE"
+          fi
           echo
           echo "=== 内核 config 自检（cmdline 控制权 / panic 延时 / 看门狗）==="
           KC=$(find build_dir -maxdepth 5 -path '*linux-zte_zx279133*' -name '.config' 2>/dev/null | head -1 || true)
