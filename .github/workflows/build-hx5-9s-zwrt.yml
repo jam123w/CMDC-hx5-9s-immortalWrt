@@ -215,18 +215,24 @@ jobs:
           		 * metadata.
           		 */
           		/*
-          		 * Lamp 1 is inferred, not measured: the OEM tree names four lamps
-          		 * led_lan0..3 on p4-6..p4-9, and on the Lite sibling p4-6 drives
-          		 * nothing because lamp 1 there belongs to the PHY.  Here p4-6 is
-          		 * the only free member of that group, so it should be lamp 1.
-          		 * Harmless if wrong -- a lamp, not a reset or enable line.
+          		 * Lamp 1 is deliberately not described here.
+          		 *
+          		 * The OEM tree names four lamps led_lan0..3 on p4-6..p4-9, and an earlier
+          		 * revision of this file guessed p4-6 for lamp 1.  That guess is out of
+          		 * range: &gpio4 (10d10100.gpio) exposes only six lines, 0..5, so the GPIO
+          		 * lookup for pin 6 fails and gpio-leds refuses to bind *any* of the lamps.
+          		 * Measured on this unit, 2026-12-04:
+          		 *
+          		 *   /sys/class/leds                -> empty
+          		 *   dmesg                          -> platform leds: deferred probe
+          		 *                                     pending: leds-gpio: Failed to get
+          		 *                                     GPIO '/leds/led-lan1'
+          		 *
+          		 * A single bad entry silenced every GPIO lamp (power, los, pon, net), while
+          		 * the four socket lamps kept working -- they are wired to the PHY/switch,
+          		 * not to the SoC.  Do not reintroduce this node without a measured pin that
+          		 * actually exists on gpio4.
           		 */
-          		led-lan1 {
-          			gpios = <&gpio4 6 GPIO_ACTIVE_LOW>;
-          			color = <LED_COLOR_ID_GREEN>;
-          			function = "lan1";
-          			default-state = "off";
-          		};
 
           		led-lan2 {
           			gpios = <&gpio4 3 GPIO_ACTIVE_LOW>;
@@ -439,6 +445,29 @@ jobs:
           	};
           };
           DTS_EOF
+          # ---- LED gate -------------------------------------------------------
+          # leds-gpio 是"一个平台设备统管全部灯"的实现：只要有一个 gpios 引用的
+          # 引脚号超出该控制器的线数，整组灯就永远 deferred probe，/sys/class/leds
+          # 全空，连电源灯都不亮。2026-12-04 实机踩过：led-lan1 写成 <&gpio4 6>，
+          # 而 &gpio4 = 10d10100.gpio 只有 6 根线 0..5。这里在编译前拦截同类错误。
+          LED_BAD=0
+          for m in $(grep -oE '<&gpio[0-4][[:space:]]+[0-9]+' "$DTS" | sed -E 's/[[:space:]]+/:/' || true); do
+            g=${m%%:*}
+            g=${g#<&}
+            pin=${m##*:}
+            case "$g" in
+              gpio4) max=6 ;;
+              *)     max=16 ;;
+            esac
+            if [ "$pin" -ge "$max" ]; then
+              echo "::error file=$DTS,line=1::$g 引脚 $pin 越界（该控制器只有 0..$((max-1))）；leds-gpio 会整组 probe 失败，编出来灯全灭"
+              LED_BAD=1
+            fi
+          done
+          if [ "$LED_BAD" != "0" ]; then
+            exit 1
+          fi
+          echo "LED_GATE: PASS (all LED pins are inside their controller's line count)"
 
           cat > target/linux/zte/image/boards/community/cmdc_hx5-9s.mk <<'MK_EOF'
           # SPDX-License-Identifier: GPL-2.0-only
