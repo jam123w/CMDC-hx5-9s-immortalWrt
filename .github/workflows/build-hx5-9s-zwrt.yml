@@ -715,6 +715,16 @@ jobs:
           CONFIG_PACKAGE_kmod-fs-vfat=y
           CONFIG_PACKAGE_kmod-fs-exfat=y
           CONFIG_PACKAGE_kmod-usb-storage-uas=y
+          # SMB 共享走 ksmbd（内核态、纯 C、约 5MB），不碰 samba4 的 C++ 依赖。
+          # 这些必须跟内核同一次编译产出：板上 apk 装不回来 —— 目标 feed
+          # （targets/zte/zx279133/packages）在镜像站是 404，所以 libstdcpp6 /
+          # libatomic1 / kmod-fs-ksmbd 一律"在所有仓库都未提供"。
+          # kmod-nls-utf8 是硬依赖：vfat 挂载的中文文件名靠 iocharset=utf8。
+          CONFIG_PACKAGE_kmod-fs-ksmbd=y
+          CONFIG_PACKAGE_kmod-nls-utf8=y
+          CONFIG_PACKAGE_ksmbd-server=y
+          CONFIG_PACKAGE_luci-app-ksmbd=y
+          CONFIG_PACKAGE_luci-i18n-ksmbd-zh-cn=y
           CFG_EOF
           sed -i 's/^ *//' .config
           make defconfig
@@ -748,6 +758,13 @@ jobs:
           grep -E "^CONFIG_PACKAGE_(luci|default-settings|default-settings-chn|dnsmasq|dropbear|firewall4|kmod-zte-npu)=" .config || true
           grep -q "^CONFIG_PACKAGE_luci=y" .config || echo "::warning::luci 没被选中，default-settings 很可能在 install 阶段再炸"
           grep -q "^CONFIG_PACKAGE_luci-lua-runtime=y" .config || echo "::warning::luci-lua-runtime 没进镜像，7Dollar 这类 Lua 模板主题会报 Unable to load Lua runtime"
+          # ksmbd 是这轮唯一必须靠编译带进来的东西：板上 apk 补不回来。
+          grep -q "^CONFIG_PACKAGE_kmod-fs-ksmbd=y" .config \
+            || echo "::error::kmod-fs-ksmbd 没被选中 —— 板上补不回来（target feed 404），这版会没有 SMB 共享"
+          grep -q "^CONFIG_PACKAGE_kmod-nls-utf8=y" .config \
+            || echo "::warning::kmod-nls-utf8 没选中，vfat 挂载的中文文件名会挂"
+          grep -q "^CONFIG_PACKAGE_luci-app-ksmbd=y" .config \
+            || echo "::warning::luci-app-ksmbd 没进 .config，SMB 只能命令行配"
           if ! grep -q "^CONFIG_PACKAGE_luci-theme-7dollar=y" .config; then
             echo "::error::luci-theme-7dollar 没进 .config —— package/ 里的源码没被 defconfig 识别，编出来还是没有主题"
             exit 1
@@ -909,6 +926,19 @@ jobs:
             test -x "$RT/etc/uci-defaults/05-leds-hx5" \
               && echo "LEDCFG_GATE: PASS（首启自动补齐 green:lan1..4 四个端口灯）" \
               || echo "::warning::rootfs 里没有 05-leds-hx5，保留配置刷机后仍然一条灯配置都没有"
+            if find "$RT/lib/modules" -name 'ksmbd.ko' 2>/dev/null | grep -q .; then
+              echo "KSMBD_GATE: PASS（ksmbd.ko 已打包）"
+              find "$RT/lib/modules" -name 'ksmbd.ko' -printf '%s %p\n' 2>/dev/null | head -2
+            else
+              echo "::error::rootfs 里没有 ksmbd.ko —— CONFIG_PACKAGE_kmod-fs-ksmbd 没生效，刷进去也没有 SMB"
+            fi
+            find "$RT/lib/modules" -name 'nls_utf8.ko' 2>/dev/null | grep -q . \
+              && echo "nls_utf8.ko: OK" \
+              || echo "::warning::rootfs 里没有 nls_utf8.ko，vfat 中文文件名会有问题"
+            test -s "$RT/usr/sbin/ksmbd.mountd" && echo "ksmbd.mountd: OK" \
+              || echo "::warning::rootfs 里没有 ksmbd.mountd，ksmbd-server 没装上"
+            test -s "$RT/etc/ksmbd/ksmbd.conf" && echo "ksmbd.conf: OK" \
+              || echo "::warning::没有 /etc/ksmbd/ksmbd.conf，LuCI 里会没东西可配"
           else
             echo "::warning::找不到 rootfs 目录，跳过 THEME_GATE"
           fi
