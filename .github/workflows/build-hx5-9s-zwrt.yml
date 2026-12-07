@@ -592,11 +592,13 @@ jobs:
           chmod 0755 "$D/05-leds-hx5"
 
           # 自检：文件落在 base-files 骨架里，4 个端口灯齐全，且没有抢 zte-pond 的灯
+          # 注意必须先滤掉注释行 —— 脚本里那句 "green:net / green:pon / red:los 归
+          # zte-pond 管" 的说明本身就会命中 grep，把自检误判成违规。
           test -x "$D/05-leds-hx5"
           for k in 'LAN1 green:lan1' 'LAN2 green:lan2' 'LAN3 green:lan3' 'LAN4 green:lan4'; do
             grep -q "add_netdev $k" "$D/05-leds-hx5" || { echo "::error::05-leds-hx5 缺: $k"; exit 1; }
           done
-          if grep -qE "green:net|green:pon|red:los" "$D/05-leds-hx5"; then
+          if grep -vE '^[[:space:]]*#' "$D/05-leds-hx5" | grep -qE "green:net|green:pon|red:los"; then
             echo "::error::05-leds-hx5 里出现了 green:net/green:pon/red:los —— 会把 zte-pond 顶掉"
             exit 1
           fi
