@@ -38,6 +38,15 @@ name: build-hx5-9s
 # produces initramfs.itb for TFTP + bootm in RAM; nothing here writes flash.
 on:
   workflow_dispatch:
+    inputs:
+      zwrt_ref:
+        description: 'ZWRT 提交 SHA 或分支，留空 = master'
+        required: false
+        default: ''
+      debug_patch:
+        description: '编入 999 调试打点补丁（上游改过 zx279133-main.c 后大概率打不上，默认关）'
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -54,9 +63,25 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: fxfall/ZWRT
-          ref: master
+          ref: ${{ inputs.zwrt_ref || 'master' }}
           path: zwrt
           fetch-depth: 1
+
+      # 编出来的固件对应哪个上游提交必须留痕：ref 是 master 时会浮动。
+      # 必须在 Flatten tree 之前取，因为扁平化会牵动 .git。
+      - name: Record ZWRT revision
+        run: |
+          set -euo pipefail
+          REF=$(git -C zwrt rev-parse HEAD)
+          SUBJ=$(git -C zwrt log -1 --pretty=%s)
+          echo "ZWRT source: $REF  $SUBJ"
+          {
+            echo "### ZWRT source"
+            echo ""
+            echo '```'
+            echo "$REF  $SUBJ"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Flatten tree
         run: |
@@ -636,6 +661,10 @@ jobs:
       #     真机已证实崩溃就发生在这次调用里，跳过它是本次唯一的控制流改动；
       #     其余仍是 15 处只读打点。
       - name: Add debug breadcrumb patch (999, applied last)
+        # 可选：上游改了 zx279133-main.c / mac.c 之后 999 的上下文会失效，
+        # 且 master 上 WOE 路径已重写，那个崩溃点可能不再存在。
+        # 默认不编，免得一次 patch 失败把整轮 build 拖死；要用就勾 debug_patch。
+        if: ${{ inputs.debug_patch }}
         run: |
           set -euo pipefail
           PD=target/linux/zte/patches-7.3
@@ -880,6 +909,8 @@ jobs:
 
       - name: Report
         if: always()
+        env:
+          DEBUG_PATCH: ${{ inputs.debug_patch }}
         run: |
           echo "=== bin/targets/zte/zx279133 ==="
           ls -l bin/targets/zte/zx279133/ 2>/dev/null || echo "(no output dir)"
@@ -961,24 +992,29 @@ jobs:
           else
             echo "::warning::找不到内核 .config，跳过 KCONFIG_GATE"
           fi
-          echo "=== 调试打点是否真的编进了模块 ==="
-          KO_N=$(find build_dir -name '*.ko' 2>/dev/null | wc -l || echo 0)
-          if [ "${KO_N:-0}" -eq 0 ]; then
-            echo "::warning::build_dir 里一个 .ko 都没有（通常是前面的步骤先失败了），跳过打点检查"
+          if [ "${DEBUG_PATCH:-false}" != "true" ]; then
+            echo "=== 调试打点：本轮未编 999（debug_patch=false），跳过打点检查 ==="
           else
-            HIT_HP=$(grep -a -l "DBGHP" -r build_dir --include='*.ko' 2>/dev/null | head -3 || true)
-            HIT_MAC=$(grep -a -l "DBGSMAC" -r build_dir --include='*.ko' 2>/dev/null | head -3 || true)
-            if [ -n "$HIT_HP" ] && [ -n "$HIT_MAC" ]; then
-              if grep -a -q "wifi-reprog" -r build_dir --include='*.ko' 2>/dev/null; then
-                echo "DBG_GATE: PASS（含 wifi-reprog 开关）"
-              else
-                echo "::warning::产物里没搜到 wifi-reprog 串，开关可能没编进去"
-              fi
-              echo "$HIT_HP"
-              echo "$HIT_MAC"
+            echo "=== 调试打点是否真的编进了模块 ==="
+            KO_N=$(find build_dir -name '*.ko' 2>/dev/null | wc -l || echo 0)
+            if [ "${KO_N:-0}" -eq 0 ]; then
+              echo "::warning::build_dir 里一个 .ko 都没有（通常是前面的步骤先失败了），跳过打点检查"
             else
-              echo "::error::产物里找不到打点（DBGHP='$HIT_HP' DBGSMAC='$HIT_MAC'），这版等于白编"
+              HIT_HP=$(grep -a -l "DBGHP" -r build_dir --include='*.ko' 2>/dev/null | head -3 || true)
+              HIT_MAC=$(grep -a -l "DBGSMAC" -r build_dir --include='*.ko' 2>/dev/null | head -3 || true)
+              if [ -n "$HIT_HP" ] && [ -n "$HIT_MAC" ]; then
+                if grep -a -q "wifi-reprog" -r build_dir --include='*.ko' 2>/dev/null; then
+                  echo "DBG_GATE: PASS（含 wifi-reprog 开关）"
+                else
+                  echo "::warning::产物里没搜到 wifi-reprog 串，开关可能没编进去"
+                fi
+                echo "$HIT_HP"
+                echo "$HIT_MAC"
+              else
+                echo "::error::产物里找不到打点（DBGHP='$HIT_HP' DBGSMAC='$HIT_MAC'），这版等于白编"
+              fi
             fi
+
           fi
 
           echo "=== arm64 Image / dtb 尺寸 ==="
