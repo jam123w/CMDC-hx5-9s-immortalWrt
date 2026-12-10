@@ -54,7 +54,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: fxfall/ZWRT
-          ref: 52bf241c75b60291fa99f202a2244531cb80ed15
+          ref: master
           path: zwrt
           fetch-depth: 1
 
