@@ -630,6 +630,54 @@ jobs:
           sh -n "$D/05-leds-hx5" && echo "SYNTAX OK"
           echo "LED_DEFAULTS: $D/05-leds-hx5 已就绪（$(wc -l < "$D/05-leds-hx5") 行）"
 
+      # ------------------------------------------ br-iptv 端口属性（组播回灌）
+      # br-iptv 三个口：pon.102 是单播 VLAN 102、pon.3900 是组播 VLAN 3900、lan2 到盒子。
+      # 组播进来会被 CPU punt（DA 是组地址，硬件 FDB 学不到），桥泛洪会把整条流
+      # 原样从 pon.102 吐回 OLT 上行 —— 实测持续 32436 kbps，而画面完全正常，
+      # 只有看 /sys/class/net/pon.102/statistics/tx_bytes 才发现。
+      # netifd 会重放 learning / isolate，但不认 mcast_flood 与 multicast_flood
+      # （两个键名都写进 UCI 试过，network reload 之后仍是 on），所以只能在
+      # 接口 up 之后用 ip link 补。绑 iptv 接口：ifdown/ifup、reload、开机都覆盖。
+      # lan2 与 pon.3900 的 mcast_flood 必须保持 on，不要在这里顺手关。
+      - name: Add IPTV bridge port flags (hotplug)
+        run: |
+          set -euo pipefail
+          D=package/base-files/files/etc/hotplug.d/iface
+          mkdir -p "$D"
+          cat > "$D/99-iptv-flags" <<'FLAGS_EOF'
+          #!/bin/sh
+          # br-iptv 端口属性收尾。
+          # pon.102  = 单播 VLAN(102)：关组播泛洪，否则整条组播流回灌到 OLT 上行。
+          # pon.3900 = 组播 VLAN(3900)：mcast_flood 保持 on，它是组播出口。
+          # lan2     = 机顶盒口：不碰，盒子靠它的 mcast_flood 收流。
+          # 为什么不用 UCI：netifd 只重放 learning / isolate，mcast_flood 与
+          # multicast_flood 两个键名都试过，network reload 之后实际值仍是 on。
+          [ "$ACTION" = "ifup" ] || exit 0
+          case "$INTERFACE" in
+                  iptv|br_iptv|zte_iptv_lan) ;;
+                  *) exit 0 ;;
+          esac
+          [ -e /sys/class/net/pon.102 ] || exit 0
+          ip link set dev pon.102 type bridge_slave mcast_flood off 2>/dev/null
+          zte-pon-mgr apply
+          FLAGS_EOF
+          chmod 0755 "$D/99-iptv-flags"
+
+          # 自检 1：文件可执行、语法正确、确实写了 mcast_flood off
+          test -x "$D/99-iptv-flags"
+          sh -n "$D/99-iptv-flags" && echo "SYNTAX OK"
+          grep -q 'mcast_flood off' "$D/99-iptv-flags" || {
+            echo "::error::99-iptv-flags 没有写 mcast_flood off"; exit 1; }
+
+          # 自检 2：不能给 lan2 / pon.3900 关泛洪 —— 关了盒子立刻断流。
+          # 先滤掉注释行，脚本里本来就有解释 lan2 / pon.3900 的说明文字。
+          if grep -vE '^[[:space:]]*#' "$D/99-iptv-flags" \
+               | grep -qE 'lan2.*mcast_flood|pon\.3900.*mcast_flood'; then
+            echo "::error::99-iptv-flags 动了 lan2 或 pon.3900 的泛洪，会断流"
+            exit 1
+          fi
+          echo "IPTV_FLAGS: $D/99-iptv-flags 已就绪（$(wc -l < "$D/99-iptv-flags") 行）"
+
       # ------------------------------------------ kernel config（观测 + 保命）
       # 1) 关掉 CONFIG_CMDLINE_FORCE：它原本把 U-Boot 传的 bootargs 整条丢弃。
       # 2) PANIC_TIMEOUT 1 -> 30：panic 后先把栈打满串口再重启。
