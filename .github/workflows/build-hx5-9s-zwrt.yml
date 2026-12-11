@@ -515,8 +515,8 @@ jobs:
             DEVICE_VENDOR := CMDC
             DEVICE_MODEL := HX5-9s
             DEVICE_DTS := zx279133-cmdc-hx5-9s
-            DEVICE_DTS_CONFIG := conf@00180491
-            SUPPORTED_DEVICES := cmdc,hx5-9s
+            DEVICE_DTS_CONFIG := conf@00180491 conf@133
+            SUPPORTED_DEVICES += cmdc,hx5-9s
           endef
           TARGET_DEVICES += cmdc_hx5-9s
           MK_EOF
@@ -677,6 +677,44 @@ jobs:
             exit 1
           fi
           echo "IPTV_FLAGS: $D/99-iptv-flags 已就绪（$(wc -l < "$D/99-iptv-flags") 行）"
+
+      # ------------------------------------------ TF 卡挂载（fstab 写进镜像）
+      # 启动到 11.7s 时 rootfs 还是 squashfs（overlay 在 11.3s 才切过去），
+      # block 会去读 /etc/config/fstab。镜像里没有这个文件就报 4 次
+      #   block: unable to load configuration (fstab: Entry not found)
+      # 之后 fstab 服务再跑一次才挂上；而且重刷后挂载配置会丢，要进 LuCI
+      # 重配一遍（实测踩过：刷完机 SMB 共享目录不存在）。
+      # 这里把 fstab 放进顶层 files/ 骨架，而不是 package/base-files：
+      # fstools 包自带 /etc/config/fstab，同一个路径两边都提供会在打包时冲突。
+      - name: Add TF card mount (fstab in image)
+        run: |
+          set -euo pipefail
+          D=files/etc/config
+          mkdir -p "$D"
+          cat > "$D/fstab" <<'FSTAB_EOF'
+          config global
+                  option anon_swap '0'
+                  option anon_mount '0'
+                  option auto_swap '1'
+                  option auto_mount '1'
+                  option delay_root '5'
+                  option check_fs '0'
+
+          config mount
+                  option enabled '1'
+                  option uuid '1E37-7B20'
+                  option target '/mnt/share'
+                  option fstype 'vfat'
+                  option options 'rw,noatime,iocharset=utf8'
+          FSTAB_EOF
+          test -s "$D/fstab"
+          grep -q "uuid '1E37-7B20'" "$D/fstab" || {
+            echo "::error::fstab 没有 UUID"; exit 1; }
+          grep -q "target '/mnt/share'" "$D/fstab" || {
+            echo "::error::fstab 没有挂载点"; exit 1; }
+          grep -q "fstype 'vfat'" "$D/fstab" || {
+            echo "::error::fstab 没有 fstype"; exit 1; }
+          echo "FSTAB: $D/fstab 已就绪（$(wc -l < "$D/fstab") 行）"
 
       # ------------------------------------------ kernel config（观测 + 保命）
       # 1) 关掉 CONFIG_CMDLINE_FORCE：它原本把 U-Boot 传的 bootargs 整条丢弃。
