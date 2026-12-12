@@ -530,7 +530,7 @@ jobs:
           # 用来在 10 秒内抓出 heredoc/YAML 把 tab 或行尾吃掉的问题。
           # 有意修改 DTS 后必须同步更新下面这一行哈希，否则本步会直接 FAILED。
           echo "7c8abc2f6268898715b0c0c250877b13022ef0ebf69202d39a0cbee9848c42fa  $DTS" | sha256sum -c -
-          echo "3a153e97e824889b4eda07f5f466de5e4373a2132ed246725d8465b5e578c1d5  target/linux/zte/image/boards/community/cmdc_hx5-9s.mk" | sha256sum -c -
+          echo "05ca79f05935cfa4048ce98428be745dbe866b268c9b040f5d2e32bc4f28da19  target/linux/zte/image/boards/community/cmdc_hx5-9s.mk" | sha256sum -c -
           # dtc 的 LABEL 规则是 [A-Za-z_][A-Za-z0-9_]* —— 带连字符的 label 会让 dtb 编译
           # 直接 "syntax error"，而且报的是行号，上一版就是卡在这里白跑一轮。
           # 提前用纯文本查一遍，不用等内核树就绪。
@@ -542,10 +542,12 @@ jobs:
           fi
           echo "LABEL_GATE: PASS"
 
-          # ==== 关键：image/Makefile 并不 include boards/community/ ====
-          # pon-onus.mk 顶部注释写着 "auto-included by image/Makefile with zero
-          # edits"，但实测 image/Makefile 只 include 了 sr1010.mk / routers.mk /
-          # pon-onus.mk 三个文件，boards/community/*.mk 从来没被解析过。
+          # ==== 关键：确认 boards/community/cmdc_hx5-9s.mk 真的被解析 ====
+          # 上游 0d6922ac69（2026-12-02）之后，image/Makefile 第 77 行是
+          #   -include $(sort $(wildcard .../boards/*.mk .../boards/community/*.mk))
+          # 这个文件现在会被自动 include，再挂一次就是重复定义：Device 宏重定义、
+          # TARGET_DEVICES 出现两条、profiles.json 可能重复。所以下面改成：
+          # 已有通配就不动，老树没有通配才补显式 include。
           # 于是 Kconfig 里根本没有 cmdc_hx5-9s 这个 profile，上一轮 .config 里
           # 那行 DEVICE 被 defconfig 静默丢掉，最后编出的是 HX5-9saLite
           # （DTB compatible = cmdc,hx5-9salite，lan1 走 &nppt 的 2.5G 路径）。
@@ -554,16 +556,23 @@ jobs:
           p = 'target/linux/zte/image/Makefile'
           s = open(p).read()
           inc = 'include boards/community/cmdc_hx5-9s.mk'
-          if inc not in s:
+          if 'boards/community/*.mk' in s:
+              print('WILDCARD: already wildcard-included, skip explicit include')
+          elif inc not in s:
               s = s.replace('$(eval $(call BuildImage))',
                             inc + '\n$(eval $(call BuildImage))')
               open(p, 'w').write(s)
+              print('PATCHED: explicit include inserted')
           PY
           tail -4 target/linux/zte/image/Makefile
-          grep -q 'boards/community/cmdc_hx5-9s.mk' target/linux/zte/image/Makefile || {
+          if grep -q 'boards/community/\*\.mk' target/linux/zte/image/Makefile; then
+            echo "INCLUDE_GATE: PASS (wildcard)"
+          elif grep -q 'boards/community/cmdc_hx5-9s.mk' target/linux/zte/image/Makefile; then
+            echo "INCLUDE_GATE: PASS (explicit)"
+          else
             echo "::error::image/Makefile 没接上 cmdc_hx5-9s.mk，编出来一定不是本机型"
             exit 1
-          }
+          fi
 
       # ------------------------------------------ LED 默认配置
       # /bin/config_generate 第 8 行：
